@@ -18,7 +18,7 @@ With a traditional setup, the banking client is installed on each workstation, a
 - **Data on endpoints.** Reports, exports and cached data end up on local disks.
 - **Patching drift.** Hundreds of machines run slightly different versions of the client.
 
-WorkSpaces Applications changes the model. The application runs on fleet instances inside your VPC. The user connects through a browser or the WorkSpaces Applications client and gets a streamed window of the application. Nothing but the display stream and input events crosses to the user's device.
+WorkSpaces Applications changes the model. The application runs on fleet instances inside your VPC. The user connects through a browser or the WorkSpaces Applications client and gets a streamed window of the application. Nothing but the display stream and input events crosses to the user's device. The same goes for the browser: Chrome runs on the fleet instance, so web content never reaches the user's machine either.
 
 ## Target architecture
 
@@ -27,17 +27,25 @@ WorkSpaces Applications changes the model. The application runs on fleet instanc
         |
         |  HTTPS streaming (via interface VPC endpoint or public endpoint)
         v
-+-------------------------- Banking VPC ---------------------------+
-|                                                                  |
-|  Private subnets (no Internet Gateway route)                     |
-|  +-----------------------------+      +-----------------------+  |
-|  | WorkSpaces Applications     | ---> | Core banking APIs /   |  |
-|  | fleet (Windows instances)   |  SG  | databases             |  |
-|  +-----------------------------+      +-----------------------+  |
-|               |                                                  |
-|               +-- VPC endpoints: SSM, S3, CloudWatch Logs, STS   |
-|                                                                  |
-+---------------------------|--------------------------------------+
++------------------------------ Banking VPC -------------------------------+
+|                                                                          |
+|  Private subnets (no direct Internet Gateway route)                      |
+|  +-----------------------------+        +-------------------------+      |
+|  | WorkSpaces Applications     | -----> | Core banking APIs /     |      |
+|  | fleet (Windows instances)   |   SG   | databases               |      |
+|  | - Bank Teller client        |        +-------------------------+      |
+|  | - Google Chrome             |                                         |
+|  +-----------------------------+                                         |
+|       |                  |                                               |
+|       |                  +-- VPC endpoints: SSM, S3, CloudWatch Logs, STS|
+|       | outbound web traffic only                                        |
+|       v                                                                  |
+|  Firewall subnet: AWS Network Firewall (domain allowlist)                |
+|       |                                                                  |
+|       v                                                                  |
+|  Public subnet: NAT Gateway --> Internet Gateway --> allowed sites       |
+|                                                                          |
++---------------------------|----------------------------------------------+
                             | Direct Connect / Site-to-Site VPN
                             v
                     On-premises data center
@@ -45,10 +53,13 @@ WorkSpaces Applications changes the model. The application runs on fleet instanc
 
 The design decisions that matter:
 
-1. **Fleet in private subnets with no internet route.** Fleet instances get elastic network interfaces in your subnets. Security groups only allow traffic to the specific backend ports the applications need. Turn off default internet access on the fleet.
+1. **Fleet in private subnets, with controlled outbound internet.** Fleet instances get elastic network interfaces in your subnets. Security groups allow traffic to the specific backend ports the applications need, plus outbound HTTPS for the browser. Users in this setup also need Google Chrome to reach a few external sites (regulator portals, card scheme portals, vendor documentation), so the fleet does need a path to the internet. Keep it outbound only:
+   - Do **not** use the fleet's *default internet access* option. It places instances in a public subnet with public IP addresses. Leave it off and route the private subnets through a NAT Gateway instead. The fleet has no inbound path from the internet.
+   - Put **AWS Network Firewall** (or your existing web proxy) between the private subnets and the NAT Gateway. Use a stateful domain list rule that only allows the sites users need and drops everything else. Add **Route 53 Resolver DNS Firewall** to block lookups for unwanted domains.
+   - Enforce the same allowlist in Chrome itself with policies baked into the image (see the Chrome component in Step 1). The network control protects you if the browser policy is bypassed, and the browser policy gives users a clear "blocked" page instead of a timeout.
 2. **Private streaming path.** Create an interface VPC endpoint for WorkSpaces Applications streaming and attach it to the stack, so streaming traffic from your corporate network reaches the fleet through the VPC instead of the public endpoint.
 3. **Identity from your IdP.** Federate with SAML 2.0 (Microsoft Entra ID, Okta, AD FS) and enforce MFA there. Users never get AWS credentials.
-4. **Lock down the stack.** In the stack's user settings, disable clipboard copy from the session to the local device, file upload and download, and local printing unless a business process requires them. This is what keeps customer data inside the VPC.
+4. **Lock down the stack.** In the stack's user settings, disable clipboard copy from the session to the local device, file upload and download, and local printing unless a business process requires them. Together with the egress allowlist, this is what keeps customer data inside the VPC: users cannot copy it out to their device, and Chrome can only reach approved sites.
 5. **Non-persistent sessions.** Fleet instances are reset after each session. Do not enable home folders unless you have a clear need, and if you do, keep the S3 bucket encrypted and private.
 6. **Audit.** Send application and Windows event logs to CloudWatch Logs, enable CloudTrail for the WorkSpaces Applications API, and record who used which stack and when.
 
@@ -92,7 +103,7 @@ Each piece does one job. Image Builder owns "what is on the machine". SSM Automa
 
 ## Step 1: Image Builder component for the banking client
 
-A component is a YAML document with build and test phases. This one installs a (fictional) teller client from a private S3 bucket. The build instance reaches S3 through a gateway endpoint, so the build subnet does not need internet access either.
+A component is a YAML document with build and test phases. This one installs a (fictional) teller client from a private S3 bucket. The build instance reaches S3 through a gateway endpoint. Note that the Amazon-managed `update-windows` component needs to reach Windows Update, so the build subnet uses the same NAT and firewall path as the fleet.
 
 ```yaml
 name: InstallBankTellerClient
@@ -134,7 +145,72 @@ phases:
               }
 ```
 
-Combine it in an image recipe with:
+A second component installs Google Chrome from the enterprise MSI and applies Chrome policies through the registry. The policies block every URL except an allowlist, block downloads, and turn off incognito mode and the password manager. Replace the example domains with the sites your users actually need, and keep them in sync with the Network Firewall domain list.
+
+```yaml
+name: InstallChromeLockedDown
+description: Install Google Chrome Enterprise with an URL allowlist
+schemaVersion: 1.0
+
+phases:
+  - name: build
+    steps:
+      - name: DownloadChrome
+        action: S3Download
+        inputs:
+          - source: s3://my-bank-artifacts/chrome/GoogleChromeStandaloneEnterprise64.msi
+            destination: C:\Installers\Chrome.msi
+
+      - name: InstallChrome
+        action: ExecutePowerShell
+        inputs:
+          commands:
+            - |
+              $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList '/i C:\Installers\Chrome.msi /qn /norestart'
+              if ($p.ExitCode -ne 0) { throw "Chrome installer failed with exit code $($p.ExitCode)" }
+              Remove-Item -Recurse -Force C:\Installers
+
+      - name: ApplyChromePolicies
+        action: ExecutePowerShell
+        inputs:
+          commands:
+            - |
+              $base = 'HKLM:\SOFTWARE\Policies\Google\Chrome'
+              New-Item -Path $base -Force | Out-Null
+              # 3 = block all downloads, 1 = incognito disabled
+              Set-ItemProperty -Path $base -Name DownloadRestrictions -Value 3 -Type DWord
+              Set-ItemProperty -Path $base -Name IncognitoModeAvailability -Value 1 -Type DWord
+              Set-ItemProperty -Path $base -Name PasswordManagerEnabled -Value 0 -Type DWord
+              Set-ItemProperty -Path $base -Name BrowserSignin -Value 0 -Type DWord
+              Set-ItemProperty -Path $base -Name SyncDisabled -Value 1 -Type DWord
+
+              # Block everything, then allow specific sites
+              New-Item -Path "$base\URLBlocklist" -Force | Out-Null
+              Set-ItemProperty -Path "$base\URLBlocklist" -Name '1' -Value '*'
+              New-Item -Path "$base\URLAllowlist" -Force | Out-Null
+              $allow = @('regulator.example.gov', 'portal.cardscheme.example', 'docs.vendor.example')
+              for ($i = 0; $i -lt $allow.Count; $i++) {
+                Set-ItemProperty -Path "$base\URLAllowlist" -Name ($i + 1).ToString() -Value $allow[$i]
+              }
+
+  - name: test
+    steps:
+      - name: VerifyChrome
+        action: ExecutePowerShell
+        inputs:
+          commands:
+            - |
+              if (-not (Test-Path 'C:\Program Files\Google\Chrome\Application\chrome.exe')) {
+                throw 'chrome.exe not found'
+              }
+              if ((Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Google\Chrome').DownloadRestrictions -ne 3) {
+                throw 'Chrome policies not applied'
+              }
+```
+
+Chrome's auto-update service is not useful on non-persistent fleet instances, because every session starts from the image. Chrome gets updated when the monthly pipeline downloads a newer MSI into the S3 bucket.
+
+Combine both components in an image recipe with:
 
 - An AWS-managed Windows Server 2022 base image as the parent.
 - The Amazon-managed `update-windows` component, so every build starts fully patched.
@@ -260,6 +336,9 @@ mainSteps:
           DisplayName: "Bank Teller"
           AbsoluteAppPath: 'C:\Program Files\BankTeller\Teller.exe'
           WorkingDirectory: 'C:\Program Files\BankTeller'
+        - Name: Chrome
+          DisplayName: "Google Chrome"
+          AbsoluteAppPath: 'C:\Program Files\Google\Chrome\Application\chrome.exe'
     outputs:
       - Name: ImageName
         Selector: "$.Image.Name"
@@ -338,7 +417,7 @@ If several pipelines run in the account, add a filter on the image ARN prefix in
 
 ## Wrapping up
 
-The user's device never joins the banking network, data stays inside the VPC, and every application change goes through a versioned pipeline: component, recipe, AMI, imported image, fleet. Each step leaves a record in Image Builder, SSM Automation history and CloudTrail. Auditors can follow that trail, and a single person could not reproduce it by hand every month.
+The user's device never joins the banking network, internet access is outbound only and limited to an allowlist, data stays inside the VPC, and every application change goes through a versioned pipeline: component, recipe, AMI, imported image, fleet. Each step leaves a record in Image Builder, SSM Automation history and CloudTrail. Auditors can follow that trail, and a single person could not reproduce it by hand every month.
 
 ### References
 
@@ -346,4 +425,5 @@ The user's device never joins the banking network, data stays inside the VPC, an
 - [CreateImportedImage API reference](https://docs.aws.amazon.com/appstream2/latest/APIReference/API_CreateImportedImage.html)
 - [Use EventBridge with Image Builder pipelines](https://docs.aws.amazon.com/imagebuilder/latest/userguide/ev-rules-for-pipeline.html)
 - [EC2 Image Builder events reference](https://docs.aws.amazon.com/eventbridge/latest/ref/events-ref-imagebuilder.html)
+- [Chrome Enterprise policy list](https://chromeenterprise.google/policies/)
 - [Cevo: Automating WorkSpaces Applications image builds with EC2 Image Builder](https://cevo.com.au/post/how-to-automate-workspaces-applications-appstream-2-0-image-builds-with-ec2-image-builder/)
