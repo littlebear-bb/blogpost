@@ -18,7 +18,7 @@ With a traditional setup, the banking client is installed on each workstation, a
 - **Data on endpoints.** Reports, exports and cached data end up on local disks.
 - **Patching drift.** Hundreds of machines run slightly different versions of the client.
 
-WorkSpaces Applications changes the model. The application runs on fleet instances on AWS. The user connects through a browser or the WorkSpaces Applications client and gets a streamed window of the application. Nothing but the display stream and input events crosses to the user's device. The same goes for the browser: Chrome runs on the fleet instance, so web content never reaches the user's machine either.
+WorkSpaces Applications changes the model. The application runs on fleet instances on AWS. The user connects through a browser or the WorkSpaces Applications client and gets a streamed window of the application. Nothing but the display stream and input events crosses to the user's device.
 
 ## How it works for the user
 
@@ -27,7 +27,7 @@ WorkSpaces Applications changes the model. The application runs on fleet instanc
 +-------------------------+          +-----------------------------------+
 | Browser or WorkSpaces   |  pixels  | WorkSpaces Applications fleet     |
 | Applications client     | <------> |  - Bank Teller client             |
-|                         |  input   |  - Google Chrome                  |
+|                         |  input   |  - Other apps (e.g. Chrome)       |
 | (no banking app         |          |            |                      |
 |  installed locally)     |          |            v                      |
 +-------------------------+          |  Banking systems (private network)|
@@ -38,13 +38,13 @@ The idea is simple: users do not open banking applications on their own machines
 
 A few principles keep this setup safe:
 
-1. **Applications run on the fleet, not on the device.** The banking client and the browser are installed only in the image. The user's device needs nothing except a browser or the WorkSpaces Applications client.
+1. **Applications run on the fleet, not on the device.** The banking client and any other application users need are installed only in the image. The user's device needs nothing except a browser or the WorkSpaces Applications client.
 2. **Only the fleet can reach banking systems.** The private network allows traffic from the fleet to the backend. Users' devices have no direct path to it.
 3. **Sign-in through the bank's identity provider.** Federate with SAML 2.0 and enforce MFA there. Users never get AWS credentials.
-4. **Data stays in the session.** In the stack's user settings, turn off clipboard copy to the local device, file upload and download, and local printing unless a business process needs them.
-5. **Clean sessions.** Fleet instances are reset after each session, so nothing a user did is left behind for the next one.
+4. **Clipboard and file transfer for daily work.** Users need to move data between their device and the session, for example pasting a customer ID into the teller client or uploading a scanned document. In the stack's user settings, allow copy and paste in both directions and allow file upload and download. Leave local printing off unless a business process needs it. This makes it possible for data to leave the session, so pair it with the bank's data loss prevention policy and keep the session logs for audit.
+5. **Clean sessions.** Fleet instances are reset after each session, so nothing a user did is left behind for the next one. That includes uploaded files: users should download anything they need before they end the session.
 
-The network design behind this (subnets, routing, how the fleet reaches the internet for Chrome) depends on each bank's environment. I'll cover it in a separate post.
+The network design behind this (subnets, routing, internet access for the fleet) depends on each bank's environment. I'll cover it in a separate post.
 
 ## The image problem
 
@@ -67,141 +67,215 @@ If you target **Windows Server 2025**, the AMI must use UEFI boot and NitroTPM v
 ## Pipeline overview
 
 ```text
+[ec2-image-builder stack]
 EC2 Image Builder pipeline (scheduled, e.g. monthly after Patch Tuesday)
-   |  components: Windows updates, banking client, hardening, tests
+   |  components: update-windows, build.yaml, hardening.yaml, test.yaml
    v
 AMI (state AVAILABLE)
    |
+[workspaces stack]
    |  EventBridge rule: "EC2 Image Builder Image State Change" -> AVAILABLE
    v
 SSM Automation runbook "ImportToWorkSpacesApplications"
+(workspaces/ssm/import-to-workspaces-applications.yaml)
    1. Get the AMI ID from the Image Builder image ARN
    2. Dry-run CreateImportedImage
    3. CreateImportedImage (with app catalog + runtime validation)
    4. Wait until the WorkSpaces Applications image is AVAILABLE
    5. (Optional) point the fleet at the new image
+   v
+WorkSpaces Applications fleet + stack -> users
 ```
 
 Each piece does one job. Image Builder owns "what is on the machine". SSM Automation owns "get it into WorkSpaces Applications". EventBridge connects them, so a pipeline run ends with an image ready to stream.
 
-## Step 1: Image Builder component for the banking client
+## Project layout
 
-A component is a YAML document with build and test phases. This one installs a (fictional) teller client from a private S3 bucket. The build instance needs access to that bucket and to Windows Update.
+The infrastructure is written in Terraform and split into two stacks. Each stack owns one side of the pipeline and is deployed on its own. One small part, the entitlements, is a CloudFormation template that Terraform deploys. Step 5 explains why.
+
+- **`ec2-image-builder` stack:** everything about the image. It holds the Image Builder components, the image recipe, the infrastructure configuration and the pipeline.
+- **`workspaces` stack:** everything about WorkSpaces Applications. It holds the SSM Automation runbook that imports the image, the EventBridge rule that triggers it, the import IAM role, the fleet, the WorkSpaces Applications stack and the entitlements.
+
+```text
+image-pipeline/
+├── ec2-image-builder/                 # stack 1: build the image
+│   ├── components/
+│   │   ├── build.yaml                 # install the business applications
+│   │   ├── hardening.yaml             # OS hardening baseline
+│   │   └── test.yaml                  # checks that run on a test instance
+│   └── *.tf                           # components, recipe, infra config, pipeline
+└── workspaces/                        # stack 2: import and stream the image
+    ├── ssm/
+    │   └── import-to-workspaces-applications.yaml   # SSM Automation runbook
+    ├── cloudformation/
+    │   └── entitlements.yaml          # entitlements (deployed by Terraform)
+    └── *.tf                           # EventBridge rule, IAM roles, fleet, stack
+```
+
+"Stack" means two things here. The two folders are infrastructure stacks. Inside the `workspaces` stack there is also a WorkSpaces Applications *stack* resource, which controls user settings and which fleet users connect to.
+
+This split keeps changes small and easy to review:
+
+- Adding an application only touches `build.yaml` and `test.yaml` in the image stack.
+- A security review of the OS only needs to read `hardening.yaml`.
+- Changing fleet size, user settings or the import logic only touches the `workspaces` stack, and never triggers an image rebuild.
+
+You can add more components the same way, for example `config.yaml` for registry settings or fonts.
+
+Deploy the `ec2-image-builder` stack first and run the pipeline once. The fleet in the `workspaces` stack needs an image to start from, so create it after the first import succeeds.
+
+## Step 1: Image Builder components (`ec2-image-builder` stack)
+
+### ec2-image-builder/components/build.yaml
+
+This component installs the business applications. The example installs a (fictional) Bank Teller client and Google Chrome from a private S3 bucket. Every application follows the same pattern: download the installer, install it silently, fail the build if the installer returns an error. The build instance needs access to the bucket and to Windows Update.
 
 ```yaml
-name: InstallBankTellerClient
-description: Install the Bank Teller desktop client
+name: BuildApplications
+description: Install business applications for WorkSpaces Applications
 schemaVersion: 1.0
 
 phases:
   - name: build
     steps:
-      - name: DownloadInstaller
+      - name: DownloadInstallers
         action: S3Download
         inputs:
           - source: s3://my-bank-artifacts/teller/BankTeller-4.2.1.msi
             destination: C:\Installers\BankTeller.msi
+          - source: s3://my-bank-artifacts/chrome/GoogleChromeStandaloneEnterprise64.msi
+            destination: C:\Installers\Chrome.msi
 
-      - name: InstallClient
+      - name: InstallApplications
         action: ExecutePowerShell
         inputs:
           commands:
             - |
-              $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList '/i C:\Installers\BankTeller.msi /qn /norestart'
-              if ($p.ExitCode -ne 0) { throw "Installer failed with exit code $($p.ExitCode)" }
+              foreach ($msi in @('C:\Installers\BankTeller.msi', 'C:\Installers\Chrome.msi')) {
+                $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/i `"$msi`" /qn /norestart"
+                if ($p.ExitCode -ne 0) { throw "$msi failed with exit code $($p.ExitCode)" }
+              }
 
       - name: Cleanup
         action: ExecutePowerShell
         inputs:
           commands:
             - Remove-Item -Recurse -Force C:\Installers
-
-  - name: test
-    steps:
-      - name: VerifyInstalled
-        action: ExecutePowerShell
-        inputs:
-          commands:
-            - |
-              if (-not (Test-Path 'C:\Program Files\BankTeller\Teller.exe')) {
-                throw 'Teller.exe not found'
-              }
 ```
 
-A second component installs Google Chrome from the enterprise MSI and applies Chrome policies through the registry. The policies block every URL except an allowlist, block downloads, and turn off incognito mode and the password manager. Replace the example domains with the sites your users actually need.
+### ec2-image-builder/components/hardening.yaml
+
+This component applies the OS baseline. The settings below are a small example. In practice this file holds your bank's baseline (for example CIS Benchmark for Windows Server). Test it with streaming early: some settings, such as strict RDP or service restrictions, can break the WorkSpaces Applications agent.
 
 ```yaml
-name: InstallChromeLockedDown
-description: Install Google Chrome Enterprise with an URL allowlist
+name: Hardening
+description: OS hardening baseline
 schemaVersion: 1.0
 
 phases:
   - name: build
     steps:
-      - name: DownloadChrome
-        action: S3Download
+      - name: DisableSmb1
+        action: ExecutePowerShell
         inputs:
-          - source: s3://my-bank-artifacts/chrome/GoogleChromeStandaloneEnterprise64.msi
-            destination: C:\Installers\Chrome.msi
+          commands:
+            - Set-SmbServerConfiguration -EnableSMB1Protocol $false -Force
 
-      - name: InstallChrome
+      - name: DisableLlmnr
         action: ExecutePowerShell
         inputs:
           commands:
             - |
-              $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList '/i C:\Installers\Chrome.msi /qn /norestart'
-              if ($p.ExitCode -ne 0) { throw "Chrome installer failed with exit code $($p.ExitCode)" }
-              Remove-Item -Recurse -Force C:\Installers
+              $key = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient'
+              New-Item -Path $key -Force | Out-Null
+              Set-ItemProperty -Path $key -Name EnableMulticast -Value 0 -Type DWord
 
-      - name: ApplyChromePolicies
+      - name: EnableFirewall
         action: ExecutePowerShell
         inputs:
           commands:
-            - |
-              $base = 'HKLM:\SOFTWARE\Policies\Google\Chrome'
-              New-Item -Path $base -Force | Out-Null
-              # 3 = block all downloads, 1 = incognito disabled
-              Set-ItemProperty -Path $base -Name DownloadRestrictions -Value 3 -Type DWord
-              Set-ItemProperty -Path $base -Name IncognitoModeAvailability -Value 1 -Type DWord
-              Set-ItemProperty -Path $base -Name PasswordManagerEnabled -Value 0 -Type DWord
-              Set-ItemProperty -Path $base -Name BrowserSignin -Value 0 -Type DWord
-              Set-ItemProperty -Path $base -Name SyncDisabled -Value 1 -Type DWord
-
-              # Block everything, then allow specific sites
-              New-Item -Path "$base\URLBlocklist" -Force | Out-Null
-              Set-ItemProperty -Path "$base\URLBlocklist" -Name '1' -Value '*'
-              New-Item -Path "$base\URLAllowlist" -Force | Out-Null
-              $allow = @('regulator.example.gov', 'portal.cardscheme.example', 'docs.vendor.example')
-              for ($i = 0; $i -lt $allow.Count; $i++) {
-                Set-ItemProperty -Path "$base\URLAllowlist" -Name ($i + 1).ToString() -Value $allow[$i]
-              }
-
-  - name: test
-    steps:
-      - name: VerifyChrome
-        action: ExecutePowerShell
-        inputs:
-          commands:
-            - |
-              if (-not (Test-Path 'C:\Program Files\Google\Chrome\Application\chrome.exe')) {
-                throw 'chrome.exe not found'
-              }
-              if ((Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Google\Chrome').DownloadRestrictions -ne 3) {
-                throw 'Chrome policies not applied'
-              }
+            - Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True
 ```
 
-Chrome's auto-update service is not useful on non-persistent fleet instances, because every session starts from the image. Chrome gets updated when the monthly pipeline downloads a newer MSI into the S3 bucket.
+### ec2-image-builder/components/test.yaml
 
-Combine both components in an image recipe with:
+This component only has a `test` phase. Image Builder runs it on a separate test instance launched from the new AMI, so it checks the real image rather than the build instance. If any check fails, the pipeline stops and no AMI is distributed, so nothing gets imported.
 
-- An AWS-managed Windows Server 2022 base image as the parent.
-- The Amazon-managed `update-windows` component, so every build starts fully patched.
-- Your hardening component (CIS or your bank's baseline). Test the baseline with streaming early. Some settings, such as aggressive RDP or service restrictions, can break the WorkSpaces Applications agent.
+```yaml
+name: TestImage
+description: Verify applications and hardening on the new image
+schemaVersion: 1.0
 
-Attach the recipe to a pipeline with a schedule, an infrastructure configuration for the build instance, and an instance profile with `AmazonSSMManagedInstanceCore` and `EC2InstanceProfileForImageBuilder`.
+phases:
+  - name: test
+    steps:
+      - name: VerifyApplications
+        action: ExecutePowerShell
+        inputs:
+          commands:
+            - |
+              $apps = @(
+                'C:\Program Files\BankTeller\Teller.exe',
+                'C:\Program Files\Google\Chrome\Application\chrome.exe'
+              )
+              foreach ($app in $apps) {
+                if (-not (Test-Path $app)) { throw "$app not found" }
+              }
 
-## Step 2: IAM role that WorkSpaces Applications uses to read the AMI
+      - name: VerifyHardening
+        action: ExecutePowerShell
+        inputs:
+          commands:
+            - |
+              if ((Get-SmbServerConfiguration).EnableSMB1Protocol) { throw 'SMBv1 is still enabled' }
+              $off = Get-NetFirewallProfile | Where-Object { -not $_.Enabled }
+              if ($off) { throw "Firewall disabled on: $($off.Name -join ', ')" }
+```
+
+### Register the components and build the recipe
+
+In the `ec2-image-builder` stack, Terraform turns each file into an Image Builder component and lists them in the recipe in order:
+
+```hcl
+locals {
+  region = "ap-southeast-1"
+}
+
+resource "aws_imagebuilder_component" "bank" {
+  for_each = toset(["build", "hardening", "test"])
+
+  name     = "bank-${each.key}"
+  version  = "1.0.0"
+  platform = "Windows"
+  data     = file("${path.module}/components/${each.key}.yaml")
+}
+
+resource "aws_imagebuilder_image_recipe" "bank" {
+  name         = "bank-workspaces-applications"
+  version      = "1.0.0"
+  parent_image = "arn:aws:imagebuilder:${local.region}:aws:image/windows-server-2022-english-full-base-x86/x.x.x"
+
+  # Order matters: patch, install, harden, test
+  component {
+    component_arn = "arn:aws:imagebuilder:${local.region}:aws:component/update-windows/x.x.x"
+  }
+  component {
+    component_arn = aws_imagebuilder_component.bank["build"].arn
+  }
+  component {
+    component_arn = aws_imagebuilder_component.bank["hardening"].arn
+  }
+  component {
+    component_arn = aws_imagebuilder_component.bank["test"].arn
+  }
+}
+```
+
+The `x.x.x` versions always pick the latest AWS-managed Windows Server 2022 base image and the latest `update-windows` component. Attach the recipe to an `aws_imagebuilder_image_pipeline` with a schedule, an infrastructure configuration for the build instance, and an instance profile with `AmazonSSMManagedInstanceCore` and `EC2InstanceProfileForImageBuilder`.
+
+When you change a component file, bump its `version` (`1.0.1`, `1.1.0`, ...) and the recipe `version`. Image Builder components are immutable, so every image can be traced to the exact component versions it was built from.
+
+## Step 2: IAM role that WorkSpaces Applications uses to read the AMI (`workspaces` stack)
 
 `CreateImportedImage` needs a role that WorkSpaces Applications can assume. It needs to describe the AMI and modify its attributes. Trust policy:
 
@@ -235,7 +309,9 @@ Permissions policy (scope it further with conditions on AMI tags if your account
 
 If the AMI's snapshots are encrypted with a customer managed KMS key, the key policy must also allow WorkSpaces Applications to use it.
 
-## Step 3: The SSM Automation runbook
+## Step 3: The SSM Automation runbook (`workspaces` stack)
+
+### workspaces/ssm/import-to-workspaces-applications.yaml
 
 The runbook mostly uses `aws:executeAwsApi` and `aws:waitForAwsResourceProperty`, so there is no Lambda function to maintain. The dry run is the exception: when validation passes, `CreateImportedImage` with `DryRun` answers with a `DryRunOperationException` (HTTP 412). An `aws:executeAwsApi` step would treat that as a failure, so the dry run runs in a short `aws:executeScript` step that catches it.
 
@@ -366,7 +442,22 @@ Notes on the runbook:
 - **Fleet update.** Leave `FleetName` empty for production and promote the image after testing on a staging fleet. When you update a running fleet's image, new sessions use the new image after instances are replaced. Existing sessions continue on the old one.
 - **Automation role.** The role in `AutomationAssumeRole` needs `imagebuilder:GetImage`, `appstream:CreateImportedImage`, `appstream:DescribeImages`, `appstream:UpdateFleet`, and `iam:PassRole` on the import role.
 
-## Step 4: Connect Image Builder to the runbook with EventBridge
+### Register the runbook
+
+In the `workspaces` stack, Terraform registers the file as an SSM Automation document:
+
+```hcl
+resource "aws_ssm_document" "import" {
+  name            = "ImportToWorkSpacesApplications"
+  document_type   = "Automation"
+  document_format = "YAML"
+  content         = file("${path.module}/ssm/import-to-workspaces-applications.yaml")
+}
+```
+
+When you edit the YAML file, `terraform apply` updates the document. The EventBridge rule in Step 4 points at this document.
+
+## Step 4: Connect Image Builder to the runbook with EventBridge (`workspaces` stack)
 
 Image Builder publishes an `EC2 Image Builder Image State Change` event to the default event bus. Match images that became `AVAILABLE`:
 
@@ -391,6 +482,90 @@ Set the rule target to the SSM Automation runbook. Use an input transformer to p
 
 If several pipelines run in the account, add a filter on the image ARN prefix in the event pattern so only the banking pipeline triggers the import.
 
+## Step 5: Entitlements with CloudFormation (`workspaces` stack)
+
+Not every user should see every application. A teller needs Bank Teller and Chrome, while a back-office user may only need Chrome. **Entitlements** control this. Each entitlement matches a SAML attribute from the identity provider (for example `groups`) and lists the applications that group can open in the stack. Entitlements only apply to SAML 2.0 federated users.
+
+This is the one part I deploy with CloudFormation instead of plain Terraform resources. The reason is API rate limiting. Each entitlement and each application association is a separate AppStream API call. When many of them are created at the same time, the API answers `Rate exceeded` and the deployment fails halfway. In CloudFormation, `DependsOn` forces resources to be created one after another, so the calls stay under the limit.
+
+### workspaces/cloudformation/entitlements.yaml
+
+```yaml
+AWSTemplateFormatVersion: "2010-09-09"
+Description: WorkSpaces Applications entitlements, created one at a time to avoid API rate limits
+
+Parameters:
+  StackName:
+    Type: String
+
+Resources:
+  TellersEntitlement:
+    Type: AWS::AppStream::Entitlement
+    Properties:
+      Name: tellers
+      StackName: !Ref StackName
+      AppVisibility: ASSOCIATED
+      Attributes:
+        - Name: groups
+          Value: Tellers
+
+  BackOfficeEntitlement:
+    Type: AWS::AppStream::Entitlement
+    DependsOn: TellersEntitlement
+    Properties:
+      Name: back-office
+      StackName: !Ref StackName
+      AppVisibility: ASSOCIATED
+      Attributes:
+        - Name: groups
+          Value: BackOffice
+
+  TellersBankTeller:
+    Type: AWS::AppStream::ApplicationEntitlementAssociation
+    DependsOn: BackOfficeEntitlement
+    Properties:
+      StackName: !Ref StackName
+      EntitlementName: tellers
+      ApplicationIdentifier: BankTeller
+
+  TellersChrome:
+    Type: AWS::AppStream::ApplicationEntitlementAssociation
+    DependsOn: TellersBankTeller
+    Properties:
+      StackName: !Ref StackName
+      EntitlementName: tellers
+      ApplicationIdentifier: Chrome
+
+  BackOfficeChrome:
+    Type: AWS::AppStream::ApplicationEntitlementAssociation
+    DependsOn: TellersChrome
+    Properties:
+      StackName: !Ref StackName
+      EntitlementName: back-office
+      ApplicationIdentifier: Chrome
+```
+
+Notes on the template:
+
+- **The chain.** Each resource depends on the one before it, so CloudFormation creates them strictly in sequence. Deployment is slower, but it does not hit the rate limit.
+- **`AppVisibility: ASSOCIATED`** means users only see the applications associated with their entitlement. `ALL` would show every application in the stack.
+- **`ApplicationIdentifier`** is the application `Name` from the `AppCatalogConfig` in the import runbook (`BankTeller`, `Chrome`). Keep the names in sync.
+
+### Deploy it from Terraform
+
+Terraform deploys the template with `aws_cloudformation_stack`, so it is still part of the `workspaces` stack and goes through the same `terraform plan` and `terraform apply`:
+
+```hcl
+resource "aws_cloudformation_stack" "entitlements" {
+  name          = "workspaces-applications-entitlements"
+  template_body = file("${path.module}/cloudformation/entitlements.yaml")
+
+  parameters = {
+    StackName = aws_appstream_stack.bank.name
+  }
+}
+```
+
 ## Operating it
 
 - **Monthly cadence.** Schedule the Image Builder pipeline for the week after Patch Tuesday. The import runs by itself, and the team only reviews the result and promotes the image to the production fleet.
@@ -408,5 +583,7 @@ Users open banking applications through WorkSpaces Applications instead of on th
 - [CreateImportedImage API reference](https://docs.aws.amazon.com/appstream2/latest/APIReference/API_CreateImportedImage.html)
 - [Use EventBridge with Image Builder pipelines](https://docs.aws.amazon.com/imagebuilder/latest/userguide/ev-rules-for-pipeline.html)
 - [EC2 Image Builder events reference](https://docs.aws.amazon.com/eventbridge/latest/ref/events-ref-imagebuilder.html)
-- [Chrome Enterprise policy list](https://chromeenterprise.google/policies/)
+- [AWS::AppStream::Entitlement (CloudFormation)](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-appstream-entitlement.html)
+- [AWS::AppStream::ApplicationEntitlementAssociation (CloudFormation)](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-appstream-applicationentitlementassociation.html)
+- [Prevent "Rate exceeded" errors in CloudFormation](https://repost.aws/knowledge-center/cloudformation-rate-exceeded-error)
 - [Cevo: Automating WorkSpaces Applications image builds with EC2 Image Builder](https://cevo.com.au/post/how-to-automate-workspaces-applications-appstream-2-0-image-builds-with-ec2-image-builder/)
