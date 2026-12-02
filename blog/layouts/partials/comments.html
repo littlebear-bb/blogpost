@@ -9,10 +9,10 @@
       s.src = 'https://giscus.app/client.js';
       s.async = true;
       s.crossOrigin = 'anonymous';
-      s.setAttribute('data-repo', {{ .repo | jsonify }});
-      s.setAttribute('data-repo-id', {{ .repoId | jsonify }});
-      s.setAttribute('data-category', {{ .category | jsonify }});
-      s.setAttribute('data-category-id', {{ .categoryId | jsonify }});
+      s.setAttribute('data-repo', {{ .repo }});
+      s.setAttribute('data-repo-id', {{ .repoId }});
+      s.setAttribute('data-category', {{ .category }});
+      s.setAttribute('data-category-id', {{ .categoryId }});
       s.setAttribute('data-mapping', 'pathname');
       s.setAttribute('data-reactions-enabled', '1');
       s.setAttribute('data-input-position', 'top');
