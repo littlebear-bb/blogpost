@@ -8,7 +8,7 @@ categories: ["Cloud"]
 
 Banking staff need to use internal applications every day: core banking clients, loan origination tools, payment back-office consoles. Those applications talk to systems that should never be reachable from a laptop on home Wi-Fi.
 
-This post shows how I deliver those applications with **Amazon WorkSpaces Applications** (formerly Amazon AppStream 2.0). The user's device only receives pixels. The application runs inside a private VPC next to the systems it needs. Then I'll show how the application image is built by **EC2 Image Builder** and imported into WorkSpaces Applications automatically by an **SSM Automation** runbook, so nobody has to click through an image builder by hand.
+This post shows how I deliver those applications with **Amazon WorkSpaces Applications** (formerly Amazon AppStream 2.0). The user's device only receives pixels. The application runs on AWS, inside the bank's private network, next to the systems it needs. Then I'll show how the application image is built by **EC2 Image Builder** and imported into WorkSpaces Applications automatically by an **SSM Automation** runbook, so nobody has to click through an image builder by hand.
 
 ## Why stream the applications instead of installing them
 
@@ -18,50 +18,33 @@ With a traditional setup, the banking client is installed on each workstation, a
 - **Data on endpoints.** Reports, exports and cached data end up on local disks.
 - **Patching drift.** Hundreds of machines run slightly different versions of the client.
 
-WorkSpaces Applications changes the model. The application runs on fleet instances inside your VPC. The user connects through a browser or the WorkSpaces Applications client and gets a streamed window of the application. Nothing but the display stream and input events crosses to the user's device. The same goes for the browser: Chrome runs on the fleet instance, so web content never reaches the user's machine either.
+WorkSpaces Applications changes the model. The application runs on fleet instances on AWS. The user connects through a browser or the WorkSpaces Applications client and gets a streamed window of the application. Nothing but the display stream and input events crosses to the user's device. The same goes for the browser: Chrome runs on the fleet instance, so web content never reaches the user's machine either.
 
-## Target architecture
+## How it works for the user
 
 ```text
- Users (browser / client)
-        |
-        |  HTTPS streaming (via interface VPC endpoint or public endpoint)
-        v
-+------------------------------ Banking VPC -------------------------------+
-|                                                                          |
-|  Private subnets (no direct Internet Gateway route)                      |
-|  +-----------------------------+        +-------------------------+      |
-|  | WorkSpaces Applications     | -----> | Core banking APIs /     |      |
-|  | fleet (Windows instances)   |   SG   | databases               |      |
-|  | - Bank Teller client        |        +-------------------------+      |
-|  | - Google Chrome             |                                         |
-|  +-----------------------------+                                         |
-|       |                  |                                               |
-|       |                  +-- VPC endpoints: SSM, S3, CloudWatch Logs, STS|
-|       | outbound web traffic only                                        |
-|       v                                                                  |
-|  Firewall subnet: AWS Network Firewall (domain allowlist)                |
-|       |                                                                  |
-|       v                                                                  |
-|  Public subnet: NAT Gateway --> Internet Gateway --> allowed sites       |
-|                                                                          |
-+---------------------------|----------------------------------------------+
-                            | Direct Connect / Site-to-Site VPN
-                            v
-                    On-premises data center
+ User's laptop / branch PC                      AWS
++-------------------------+          +-----------------------------------+
+| Browser or WorkSpaces   |  pixels  | WorkSpaces Applications fleet     |
+| Applications client     | <------> |  - Bank Teller client             |
+|                         |  input   |  - Google Chrome                  |
+| (no banking app         |          |            |                      |
+|  installed locally)     |          |            v                      |
++-------------------------+          |  Banking systems (private network)|
+                                     +-----------------------------------+
 ```
 
-The design decisions that matter:
+The idea is simple: users do not open banking applications on their own machines. They sign in to WorkSpaces Applications, pick an application from the catalog, and the application opens in a streamed window. The application itself runs on a fleet instance on AWS, inside the bank's private network, next to the systems it talks to.
 
-1. **Fleet in private subnets, with controlled outbound internet.** Fleet instances get elastic network interfaces in your subnets. Security groups allow traffic to the specific backend ports the applications need, plus outbound HTTPS for the browser. Users in this setup also need Google Chrome to reach a few external sites (regulator portals, card scheme portals, vendor documentation), so the fleet does need a path to the internet. Keep it outbound only:
-   - Do **not** use the fleet's *default internet access* option. It places instances in a public subnet with public IP addresses. Leave it off and route the private subnets through a NAT Gateway instead. The fleet has no inbound path from the internet.
-   - Put **AWS Network Firewall** (or your existing web proxy) between the private subnets and the NAT Gateway. Use a stateful domain list rule that only allows the sites users need and drops everything else. Add **Route 53 Resolver DNS Firewall** to block lookups for unwanted domains.
-   - Enforce the same allowlist in Chrome itself with policies baked into the image (see the Chrome component in Step 1). The network control protects you if the browser policy is bypassed, and the browser policy gives users a clear "blocked" page instead of a timeout.
-2. **Private streaming path.** Create an interface VPC endpoint for WorkSpaces Applications streaming and attach it to the stack, so streaming traffic from your corporate network reaches the fleet through the VPC instead of the public endpoint.
-3. **Identity from your IdP.** Federate with SAML 2.0 (Microsoft Entra ID, Okta, AD FS) and enforce MFA there. Users never get AWS credentials.
-4. **Lock down the stack.** In the stack's user settings, disable clipboard copy from the session to the local device, file upload and download, and local printing unless a business process requires them. Together with the egress allowlist, this is what keeps customer data inside the VPC: users cannot copy it out to their device, and Chrome can only reach approved sites.
-5. **Non-persistent sessions.** Fleet instances are reset after each session. Do not enable home folders unless you have a clear need, and if you do, keep the S3 bucket encrypted and private.
-6. **Audit.** Send application and Windows event logs to CloudWatch Logs, enable CloudTrail for the WorkSpaces Applications API, and record who used which stack and when.
+A few principles keep this setup safe:
+
+1. **Applications run on the fleet, not on the device.** The banking client and the browser are installed only in the image. The user's device needs nothing except a browser or the WorkSpaces Applications client.
+2. **Only the fleet can reach banking systems.** The private network allows traffic from the fleet to the backend. Users' devices have no direct path to it.
+3. **Sign-in through the bank's identity provider.** Federate with SAML 2.0 and enforce MFA there. Users never get AWS credentials.
+4. **Data stays in the session.** In the stack's user settings, turn off clipboard copy to the local device, file upload and download, and local printing unless a business process needs them.
+5. **Clean sessions.** Fleet instances are reset after each session, so nothing a user did is left behind for the next one.
+
+The network design behind this (subnets, routing, how the fleet reaches the internet for Chrome) depends on each bank's environment. I'll cover it in a separate post.
 
 ## The image problem
 
@@ -103,7 +86,7 @@ Each piece does one job. Image Builder owns "what is on the machine". SSM Automa
 
 ## Step 1: Image Builder component for the banking client
 
-A component is a YAML document with build and test phases. This one installs a (fictional) teller client from a private S3 bucket. The build instance reaches S3 through a gateway endpoint. Note that the Amazon-managed `update-windows` component needs to reach Windows Update, so the build subnet uses the same NAT and firewall path as the fleet.
+A component is a YAML document with build and test phases. This one installs a (fictional) teller client from a private S3 bucket. The build instance needs access to that bucket and to Windows Update.
 
 ```yaml
 name: InstallBankTellerClient
@@ -145,7 +128,7 @@ phases:
               }
 ```
 
-A second component installs Google Chrome from the enterprise MSI and applies Chrome policies through the registry. The policies block every URL except an allowlist, block downloads, and turn off incognito mode and the password manager. Replace the example domains with the sites your users actually need, and keep them in sync with the Network Firewall domain list.
+A second component installs Google Chrome from the enterprise MSI and applies Chrome policies through the registry. The policies block every URL except an allowlist, block downloads, and turn off incognito mode and the password manager. Replace the example domains with the sites your users actually need.
 
 ```yaml
 name: InstallChromeLockedDown
@@ -216,7 +199,7 @@ Combine both components in an image recipe with:
 - The Amazon-managed `update-windows` component, so every build starts fully patched.
 - Your hardening component (CIS or your bank's baseline). Test the baseline with streaming early. Some settings, such as aggressive RDP or service restrictions, can break the WorkSpaces Applications agent.
 
-Attach the recipe to a pipeline with a schedule, an infrastructure configuration that uses a private subnet, and an instance profile with `AmazonSSMManagedInstanceCore` and `EC2InstanceProfileForImageBuilder`.
+Attach the recipe to a pipeline with a schedule, an infrastructure configuration for the build instance, and an instance profile with `AmazonSSMManagedInstanceCore` and `EC2InstanceProfileForImageBuilder`.
 
 ## Step 2: IAM role that WorkSpaces Applications uses to read the AMI
 
@@ -417,7 +400,7 @@ If several pipelines run in the account, add a filter on the image ARN prefix in
 
 ## Wrapping up
 
-The user's device never joins the banking network, internet access is outbound only and limited to an allowlist, data stays inside the VPC, and every application change goes through a versioned pipeline: component, recipe, AMI, imported image, fleet. Each step leaves a record in Image Builder, SSM Automation history and CloudTrail. Auditors can follow that trail, and a single person could not reproduce it by hand every month.
+Users open banking applications through WorkSpaces Applications instead of on their own machines, so their devices never join the banking network. Every application change goes through a versioned pipeline: component, recipe, AMI, imported image, fleet. Each step leaves a record in Image Builder, SSM Automation history and CloudTrail. Auditors can follow that trail, and a single person could not reproduce it by hand every month.
 
 ### References
 
