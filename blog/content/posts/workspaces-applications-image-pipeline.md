@@ -41,8 +41,8 @@ A few principles keep this setup safe:
 1. **Applications run on the fleet, not on the device.** The banking client and the browser are installed only in the image. The user's device needs nothing except a browser or the WorkSpaces Applications client.
 2. **Only the fleet can reach banking systems.** The private network allows traffic from the fleet to the backend. Users' devices have no direct path to it.
 3. **Sign-in through the bank's identity provider.** Federate with SAML 2.0 and enforce MFA there. Users never get AWS credentials.
-4. **Data stays in the session.** In the stack's user settings, turn off clipboard copy to the local device, file upload and download, and local printing unless a business process needs them.
-5. **Clean sessions.** Fleet instances are reset after each session, so nothing a user did is left behind for the next one.
+4. **Clipboard and file transfer for daily work.** Users need to move data between their device and the session, for example pasting a customer ID into the teller client or uploading a scanned document. In the stack's user settings, allow copy and paste in both directions and allow file upload and download. Leave local printing off unless a business process needs it. This makes it possible for data to leave the session, so pair it with the bank's data loss prevention policy and keep the session logs for audit.
+5. **Clean sessions.** Fleet instances are reset after each session, so nothing a user did is left behind for the next one. That includes uploaded files: users should download anything they need before they end the session.
 
 The network design behind this (subnets, routing, how the fleet reaches the internet for Chrome) depends on each bank's environment. I'll cover it in a separate post.
 
