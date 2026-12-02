@@ -30,21 +30,15 @@ Before this runbook, extending access worked like this: the user opened a Jira t
 ### The new flow
 
 ```mermaid
-sequenceDiagram
-  actor U as User
-  participant J as Jira
-  participant S as SSM Automation
-  participant IC as Identity Center
-  participant EB as Scheduler
-  U->>J: Open access ticket
-  J-->>J: Manager approves
-  U->>S: Run runbook (ticket, hours)
-  S->>S: 1. Who started me?
-  S->>J: 2. Approved? Same user?
-  S->>IC: 3. Assign permission set
-  S->>EB: 4. Create or move expiry
-  S->>J: 5. Comment "access until ..."
-  EB->>IC: At expiry: remove assignment
+flowchart TD
+  A(["User opens a Jira ticket"]) --> B["Manager approves"]
+  B --> C["User runs the runbook<br/>(ticket key, hours)"]
+  C --> D{"Approved, and requested<br/>by the same user?"}
+  D -->|No| X(["Stop with an error"])
+  D -->|Yes| E["Assign DarwiniumRuleEditor<br/>in IAM Identity Center"]
+  E --> F["Create or move the expiry<br/>in EventBridge Scheduler"]
+  F --> G["Comment on the ticket:<br/>access until ..."]
+  F -.->|"at expiry"| H(["Scheduler removes<br/>the assignment"])
 ```
 
 The approval stays in Jira, where managers already work. The runbook enforces three checks before it grants anything:
