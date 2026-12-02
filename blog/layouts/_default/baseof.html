@@ -21,5 +21,6 @@
     <div class="container"><p>&copy; {{ now.Year }} {{ site.Title }}. Built with Hugo and GitHub Pages.</p></div>
   </footer>
   <script src="{{ "js/theme.js" | relURL }}"></script>
+  {{ if .Store.Get "hasMermaid" }}{{ partial "mermaid.html" . }}{{ end }}
 </body>
 </html>

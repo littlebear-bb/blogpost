@@ -28,6 +28,12 @@ jobs:
       - name: Build site
         working-directory: blog
         run: hugo --minify
+      - name: Bundle Mermaid (served from the site, no runtime CDN)
+        working-directory: blog
+        run: |
+          mkdir -p public/js
+          curl -fsSL "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js" -o public/js/mermaid.min.js
+          test -s public/js/mermaid.min.js
       - name: Build search index
         working-directory: blog
         run: npx --yes pagefind --site public

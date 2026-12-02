@@ -1,0 +1,26 @@
+<script src="{{ "js/mermaid.min.js" | relURL }}"></script>
+<script>
+  (function () {
+    var blocks = Array.prototype.slice.call(document.querySelectorAll("pre.mermaid"));
+    if (!window.mermaid || !blocks.length) { return; }
+    blocks.forEach(function (b) { b.dataset.source = b.textContent; });
+
+    function render() {
+      var dark = document.documentElement.getAttribute("data-theme") === "dark";
+      window.mermaid.initialize({
+        startOnLoad: false,
+        securityLevel: "strict",
+        theme: dark ? "dark" : "default",
+        fontFamily: getComputedStyle(document.body).fontFamily,
+        flowchart: { useMaxWidth: true, htmlLabels: true },
+        sequence: { useMaxWidth: false }
+      });
+      blocks.forEach(function (b) { b.removeAttribute("data-processed"); b.textContent = b.dataset.source; });
+      window.mermaid.run({ nodes: blocks });
+    }
+
+    render();
+    // Re-render with the matching theme when the reader toggles light/dark
+    new MutationObserver(render).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+  })();
+</script>

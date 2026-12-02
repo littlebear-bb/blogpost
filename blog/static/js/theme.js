@@ -31,7 +31,7 @@
     return ok ? Promise.resolve() : Promise.reject();
   }
 
-  document.querySelectorAll('.entry-content pre').forEach(function (pre) {
+  document.querySelectorAll('.entry-content pre:not(.mermaid)').forEach(function (pre) {
     var btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'copy-btn';
@@ -50,6 +50,8 @@
         setTimeout(function () { btn.textContent = i18n.copy; btn.classList.remove('copied'); }, 1800);
       });
     });
-    pre.appendChild(btn);
+    // Attach to the non-scrolling wrapper so the button stays put when the code scrolls sideways
+    var holder = pre.parentElement && pre.parentElement.classList.contains('highlight') ? pre.parentElement : pre;
+    holder.appendChild(btn);
   });
 })();

@@ -22,16 +22,17 @@ WorkSpaces Applications changes the model. The application runs on fleet instanc
 
 ## How it works for the user
 
-```text
- User's laptop / branch PC                      AWS
-+-------------------------+          +-----------------------------------+
-| Browser or WorkSpaces   |  pixels  | WorkSpaces Applications fleet     |
-| Applications client     | <------> |  - Bank Teller client             |
-|                         |  input   |  - Other apps (e.g. Chrome)       |
-| (no banking app         |          |            |                      |
-|  installed locally)     |          |            v                      |
-+-------------------------+          |  Banking systems (private network)|
-                                     +-----------------------------------+
+```mermaid
+flowchart TD
+  subgraph Device["User's laptop / branch PC"]
+    C["Browser or WorkSpaces Applications client<br/>(no banking app installed)"]
+  end
+  subgraph AWS["AWS"]
+    F["WorkSpaces Applications fleet<br/>Bank Teller client, Chrome, other apps"]
+    B[("Banking systems<br/>(private network)")]
+  end
+  C <-->|"screen pixels / keyboard and mouse"| F
+  F --> B
 ```
 
 The idea is simple: users do not open banking applications on their own machines. They sign in to WorkSpaces Applications, pick an application from the catalog, and the application opens in a streamed window. The application itself runs on a fleet instance on AWS, inside the bank's private network, next to the systems it talks to.
@@ -66,26 +67,31 @@ If you target **Windows Server 2025**, the AMI must use UEFI boot and NitroTPM v
 
 ## Pipeline overview
 
-```text
-[ec2-image-builder stack]
-EC2 Image Builder pipeline (scheduled, e.g. monthly after Patch Tuesday)
-   |  components: update-windows, build.yaml, hardening.yaml, test.yaml
-   v
-AMI (state AVAILABLE)
-   |
-[workspaces stack]
-   |  EventBridge rule: "EC2 Image Builder Image State Change" -> AVAILABLE
-   v
-SSM Automation runbook "ImportToWorkSpacesApplications"
-(workspaces/ssm/import-to-workspaces-applications.yaml)
-   1. Get the AMI ID from the Image Builder image ARN
-   2. Dry-run CreateImportedImage
-   3. CreateImportedImage (with app catalog + runtime validation)
-   4. Wait until the WorkSpaces Applications image is AVAILABLE
-   5. (Optional) point the fleet at the new image
-   v
-WorkSpaces Applications fleet + stack -> users
+```mermaid
+flowchart TD
+  subgraph IB["ec2-image-builder stack"]
+    P["EC2 Image Builder pipeline<br/>monthly, after Patch Tuesday"]
+    AMI["AMI (AVAILABLE)"]
+    P -->|"update-windows, build.yaml,<br/>hardening.yaml, test.yaml"| AMI
+  end
+  subgraph WS["workspaces stack"]
+    EB["EventBridge rule<br/>Image State Change = AVAILABLE"]
+    SSM["SSM Automation<br/>ImportToWorkSpacesApplications"]
+    IMG["WorkSpaces Applications image"]
+    FL["Fleet + stack"]
+    EB --> SSM --> IMG --> FL
+  end
+  AMI --> EB
+  FL --> U(["Users"])
 ```
+
+The runbook (`workspaces/ssm/import-to-workspaces-applications.yaml`) does five things:
+
+1. Gets the AMI ID from the Image Builder image ARN.
+2. Dry-runs `CreateImportedImage`.
+3. Runs `CreateImportedImage` with the app catalog and runtime validation.
+4. Waits until the WorkSpaces Applications image is `AVAILABLE`.
+5. Optionally points the fleet at the new image.
 
 Each piece does one job. Image Builder owns "what is on the machine". SSM Automation owns "get it into WorkSpaces Applications". EventBridge connects them, so a pipeline run ends with an image ready to stream.
 
