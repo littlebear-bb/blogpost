@@ -67,43 +67,64 @@ If you target **Windows Server 2025**, the AMI must use UEFI boot and NitroTPM v
 ## Pipeline overview
 
 ```text
+[ec2-image-builder stack]
 EC2 Image Builder pipeline (scheduled, e.g. monthly after Patch Tuesday)
    |  components: update-windows, build.yaml, hardening.yaml, test.yaml
    v
 AMI (state AVAILABLE)
    |
+[workspaces stack]
    |  EventBridge rule: "EC2 Image Builder Image State Change" -> AVAILABLE
    v
 SSM Automation runbook "ImportToWorkSpacesApplications"
-(ssm/import-to-workspaces-applications.yaml)
+(workspaces/ssm/import-to-workspaces-applications.yaml)
    1. Get the AMI ID from the Image Builder image ARN
    2. Dry-run CreateImportedImage
    3. CreateImportedImage (with app catalog + runtime validation)
    4. Wait until the WorkSpaces Applications image is AVAILABLE
    5. (Optional) point the fleet at the new image
+   v
+WorkSpaces Applications fleet + stack -> users
 ```
 
 Each piece does one job. Image Builder owns "what is on the machine". SSM Automation owns "get it into WorkSpaces Applications". EventBridge connects them, so a pipeline run ends with an image ready to stream.
 
 ## Project layout
 
-I keep each concern in its own file. Image Builder components live in `components/`: one file installs the applications, one hardens the OS, one tests the result. The SSM Automation runbook has its own file in `ssm/`.
+The project is split into two infrastructure stacks. Each stack owns one side of the pipeline and is deployed on its own.
+
+- **`ec2-image-builder` stack:** everything about the image. It holds the Image Builder components, the image recipe, the infrastructure configuration and the pipeline.
+- **`workspaces` stack:** everything about WorkSpaces Applications. It holds the SSM Automation runbook that imports the image, the EventBridge rule that triggers it, the import IAM role, the fleet and the WorkSpaces Applications stack.
 
 ```text
 image-pipeline/
-├── components/
-│   ├── build.yaml        # install the business applications
-│   ├── hardening.yaml    # OS hardening baseline
-│   └── test.yaml         # checks that run on a test instance
-└── ssm/
-    └── import-to-workspaces-applications.yaml   # SSM Automation runbook
+├── ec2-image-builder/                 # stack 1: build the image
+│   ├── components/
+│   │   ├── build.yaml                 # install the business applications
+│   │   ├── hardening.yaml             # OS hardening baseline
+│   │   └── test.yaml                  # checks that run on a test instance
+│   └── ...                            # recipe, infrastructure config, pipeline
+└── workspaces/                        # stack 2: import and stream the image
+    ├── ssm/
+    │   └── import-to-workspaces-applications.yaml   # SSM Automation runbook
+    └── ...                            # EventBridge rule, IAM role, fleet, stack
 ```
 
-Splitting the files keeps changes small and easy to review. Adding an application only touches `build.yaml` and `test.yaml`. A security review only needs to read `hardening.yaml`. The import logic changes independently of what is installed on the image. You can add more components the same way, for example `config.yaml` for registry settings or fonts.
+"Stack" means two things here. The two folders are infrastructure stacks. Inside the `workspaces` stack there is also a WorkSpaces Applications *stack* resource, which controls user settings and which fleet users connect to.
 
-## Step 1: Image Builder components
+This split keeps changes small and easy to review:
 
-### components/build.yaml
+- Adding an application only touches `build.yaml` and `test.yaml` in the image stack.
+- A security review of the OS only needs to read `hardening.yaml`.
+- Changing fleet size, user settings or the import logic only touches the `workspaces` stack, and never triggers an image rebuild.
+
+You can add more components the same way, for example `config.yaml` for registry settings or fonts.
+
+Deploy the `ec2-image-builder` stack first and run the pipeline once. The fleet in the `workspaces` stack needs an image to start from, so create it after the first import succeeds.
+
+## Step 1: Image Builder components (`ec2-image-builder` stack)
+
+### ec2-image-builder/components/build.yaml
 
 This component installs the business applications. The example installs a (fictional) Bank Teller client and Google Chrome from a private S3 bucket. Every application follows the same pattern: download the installer, install it silently, fail the build if the installer returns an error. The build instance needs access to the bucket and to Windows Update.
 
@@ -140,7 +161,7 @@ phases:
             - Remove-Item -Recurse -Force C:\Installers
 ```
 
-### components/hardening.yaml
+### ec2-image-builder/components/hardening.yaml
 
 This component applies the OS baseline. The settings below are a small example. In practice this file holds your bank's baseline (for example CIS Benchmark for Windows Server). Test it with streaming early: some settings, such as strict RDP or service restrictions, can break the WorkSpaces Applications agent.
 
@@ -174,7 +195,7 @@ phases:
             - Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True
 ```
 
-### components/test.yaml
+### ec2-image-builder/components/test.yaml
 
 This component only has a `test` phase. Image Builder runs it on a separate test instance launched from the new AMI, so it checks the real image rather than the build instance. If any check fails, the pipeline stops and no AMI is distributed, so nothing gets imported.
 
@@ -219,7 +240,7 @@ for c in build hardening test; do
     --name "bank-$c" \
     --semantic-version 1.0.0 \
     --platform Windows \
-    --data "file://components/$c.yaml"
+    --data "file://ec2-image-builder/components/$c.yaml"
 done
 ```
 
@@ -234,7 +255,7 @@ Use an AWS-managed Windows Server 2022 base image as the parent. Attach the reci
 
 When you change a component, bump its semantic version (`1.0.1`, `1.1.0`, ...) and create a new recipe version. Image Builder components are immutable, so every image can be traced to the exact component versions it was built from.
 
-## Step 2: IAM role that WorkSpaces Applications uses to read the AMI
+## Step 2: IAM role that WorkSpaces Applications uses to read the AMI (`workspaces` stack)
 
 `CreateImportedImage` needs a role that WorkSpaces Applications can assume. It needs to describe the AMI and modify its attributes. Trust policy:
 
@@ -268,9 +289,9 @@ Permissions policy (scope it further with conditions on AMI tags if your account
 
 If the AMI's snapshots are encrypted with a customer managed KMS key, the key policy must also allow WorkSpaces Applications to use it.
 
-## Step 3: The SSM Automation runbook
+## Step 3: The SSM Automation runbook (`workspaces` stack)
 
-### ssm/import-to-workspaces-applications.yaml
+### workspaces/ssm/import-to-workspaces-applications.yaml
 
 The runbook mostly uses `aws:executeAwsApi` and `aws:waitForAwsResourceProperty`, so there is no Lambda function to maintain. The dry run is the exception: when validation passes, `CreateImportedImage` with `DryRun` answers with a `DryRunOperationException` (HTTP 412). An `aws:executeAwsApi` step would treat that as a failure, so the dry run runs in a short `aws:executeScript` step that catches it.
 
@@ -410,12 +431,12 @@ aws ssm create-document \
   --name ImportToWorkSpacesApplications \
   --document-type Automation \
   --document-format YAML \
-  --content file://ssm/import-to-workspaces-applications.yaml
+  --content file://workspaces/ssm/import-to-workspaces-applications.yaml
 ```
 
 When you change the file later, run `aws ssm update-document` with `--document-version '$LATEST'`, then set the new version as default with `aws ssm update-document-default-version`. The EventBridge rule always runs the default version.
 
-## Step 4: Connect Image Builder to the runbook with EventBridge
+## Step 4: Connect Image Builder to the runbook with EventBridge (`workspaces` stack)
 
 Image Builder publishes an `EC2 Image Builder Image State Change` event to the default event bus. Match images that became `AVAILABLE`:
 
