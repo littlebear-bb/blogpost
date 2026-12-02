@@ -91,10 +91,10 @@ Each piece does one job. Image Builder owns "what is on the machine". SSM Automa
 
 ## Project layout
 
-The project is split into two infrastructure stacks. Each stack owns one side of the pipeline and is deployed on its own.
+The infrastructure is written in Terraform and split into two stacks. Each stack owns one side of the pipeline and is deployed on its own. One small part, the entitlements, is a CloudFormation template that Terraform deploys. Step 5 explains why.
 
 - **`ec2-image-builder` stack:** everything about the image. It holds the Image Builder components, the image recipe, the infrastructure configuration and the pipeline.
-- **`workspaces` stack:** everything about WorkSpaces Applications. It holds the SSM Automation runbook that imports the image, the EventBridge rule that triggers it, the import IAM role, the fleet and the WorkSpaces Applications stack.
+- **`workspaces` stack:** everything about WorkSpaces Applications. It holds the SSM Automation runbook that imports the image, the EventBridge rule that triggers it, the import IAM role, the fleet, the WorkSpaces Applications stack and the entitlements.
 
 ```text
 image-pipeline/
@@ -103,11 +103,13 @@ image-pipeline/
 │   │   ├── build.yaml                 # install the business applications
 │   │   ├── hardening.yaml             # OS hardening baseline
 │   │   └── test.yaml                  # checks that run on a test instance
-│   └── ...                            # recipe, infrastructure config, pipeline
+│   └── *.tf                           # components, recipe, infra config, pipeline
 └── workspaces/                        # stack 2: import and stream the image
     ├── ssm/
     │   └── import-to-workspaces-applications.yaml   # SSM Automation runbook
-    └── ...                            # EventBridge rule, IAM role, fleet, stack
+    ├── cloudformation/
+    │   └── entitlements.yaml          # entitlements (deployed by Terraform)
+    └── *.tf                           # EventBridge rule, IAM roles, fleet, stack
 ```
 
 "Stack" means two things here. The two folders are infrastructure stacks. Inside the `workspaces` stack there is also a WorkSpaces Applications *stack* resource, which controls user settings and which fleet users connect to.
@@ -232,28 +234,46 @@ phases:
 
 ### Register the components and build the recipe
 
-Each file becomes an Image Builder component:
+In the `ec2-image-builder` stack, Terraform turns each file into an Image Builder component and lists them in the recipe in order:
 
-```bash
-for c in build hardening test; do
-  aws imagebuilder create-component \
-    --name "bank-$c" \
-    --semantic-version 1.0.0 \
-    --platform Windows \
-    --data "file://ec2-image-builder/components/$c.yaml"
-done
+```hcl
+locals {
+  region = "ap-southeast-1"
+}
+
+resource "aws_imagebuilder_component" "bank" {
+  for_each = toset(["build", "hardening", "test"])
+
+  name     = "bank-${each.key}"
+  version  = "1.0.0"
+  platform = "Windows"
+  data     = file("${path.module}/components/${each.key}.yaml")
+}
+
+resource "aws_imagebuilder_image_recipe" "bank" {
+  name         = "bank-workspaces-applications"
+  version      = "1.0.0"
+  parent_image = "arn:aws:imagebuilder:${local.region}:aws:image/windows-server-2022-english-full-base-x86/x.x.x"
+
+  # Order matters: patch, install, harden, test
+  component {
+    component_arn = "arn:aws:imagebuilder:${local.region}:aws:component/update-windows/x.x.x"
+  }
+  component {
+    component_arn = aws_imagebuilder_component.bank["build"].arn
+  }
+  component {
+    component_arn = aws_imagebuilder_component.bank["hardening"].arn
+  }
+  component {
+    component_arn = aws_imagebuilder_component.bank["test"].arn
+  }
+}
 ```
 
-Then create an image recipe with components in this order:
+The `x.x.x` versions always pick the latest AWS-managed Windows Server 2022 base image and the latest `update-windows` component. Attach the recipe to an `aws_imagebuilder_image_pipeline` with a schedule, an infrastructure configuration for the build instance, and an instance profile with `AmazonSSMManagedInstanceCore` and `EC2InstanceProfileForImageBuilder`.
 
-1. The Amazon-managed `update-windows` component, so every build starts fully patched.
-2. `bank-build`
-3. `bank-hardening`
-4. `bank-test`
-
-Use an AWS-managed Windows Server 2022 base image as the parent. Attach the recipe to a pipeline with a schedule, an infrastructure configuration for the build instance, and an instance profile with `AmazonSSMManagedInstanceCore` and `EC2InstanceProfileForImageBuilder`.
-
-When you change a component, bump its semantic version (`1.0.1`, `1.1.0`, ...) and create a new recipe version. Image Builder components are immutable, so every image can be traced to the exact component versions it was built from.
+When you change a component file, bump its `version` (`1.0.1`, `1.1.0`, ...) and the recipe `version`. Image Builder components are immutable, so every image can be traced to the exact component versions it was built from.
 
 ## Step 2: IAM role that WorkSpaces Applications uses to read the AMI (`workspaces` stack)
 
@@ -424,17 +444,18 @@ Notes on the runbook:
 
 ### Register the runbook
 
-The runbook file is registered as an SSM Automation document:
+In the `workspaces` stack, Terraform registers the file as an SSM Automation document:
 
-```bash
-aws ssm create-document \
-  --name ImportToWorkSpacesApplications \
-  --document-type Automation \
-  --document-format YAML \
-  --content file://workspaces/ssm/import-to-workspaces-applications.yaml
+```hcl
+resource "aws_ssm_document" "import" {
+  name            = "ImportToWorkSpacesApplications"
+  document_type   = "Automation"
+  document_format = "YAML"
+  content         = file("${path.module}/ssm/import-to-workspaces-applications.yaml")
+}
 ```
 
-When you change the file later, run `aws ssm update-document` with `--document-version '$LATEST'`, then set the new version as default with `aws ssm update-document-default-version`. The EventBridge rule always runs the default version.
+When you edit the YAML file, `terraform apply` updates the document. The EventBridge rule in Step 4 points at this document.
 
 ## Step 4: Connect Image Builder to the runbook with EventBridge (`workspaces` stack)
 
@@ -461,6 +482,90 @@ Set the rule target to the SSM Automation runbook. Use an input transformer to p
 
 If several pipelines run in the account, add a filter on the image ARN prefix in the event pattern so only the banking pipeline triggers the import.
 
+## Step 5: Entitlements with CloudFormation (`workspaces` stack)
+
+Not every user should see every application. A teller needs Bank Teller and Chrome, while a back-office user may only need Chrome. **Entitlements** control this. Each entitlement matches a SAML attribute from the identity provider (for example `groups`) and lists the applications that group can open in the stack. Entitlements only apply to SAML 2.0 federated users.
+
+This is the one part I deploy with CloudFormation instead of plain Terraform resources. The reason is API rate limiting. Each entitlement and each application association is a separate AppStream API call. When many of them are created at the same time, the API answers `Rate exceeded` and the deployment fails halfway. In CloudFormation, `DependsOn` forces resources to be created one after another, so the calls stay under the limit.
+
+### workspaces/cloudformation/entitlements.yaml
+
+```yaml
+AWSTemplateFormatVersion: "2010-09-09"
+Description: WorkSpaces Applications entitlements, created one at a time to avoid API rate limits
+
+Parameters:
+  StackName:
+    Type: String
+
+Resources:
+  TellersEntitlement:
+    Type: AWS::AppStream::Entitlement
+    Properties:
+      Name: tellers
+      StackName: !Ref StackName
+      AppVisibility: ASSOCIATED
+      Attributes:
+        - Name: groups
+          Value: Tellers
+
+  BackOfficeEntitlement:
+    Type: AWS::AppStream::Entitlement
+    DependsOn: TellersEntitlement
+    Properties:
+      Name: back-office
+      StackName: !Ref StackName
+      AppVisibility: ASSOCIATED
+      Attributes:
+        - Name: groups
+          Value: BackOffice
+
+  TellersBankTeller:
+    Type: AWS::AppStream::ApplicationEntitlementAssociation
+    DependsOn: BackOfficeEntitlement
+    Properties:
+      StackName: !Ref StackName
+      EntitlementName: tellers
+      ApplicationIdentifier: BankTeller
+
+  TellersChrome:
+    Type: AWS::AppStream::ApplicationEntitlementAssociation
+    DependsOn: TellersBankTeller
+    Properties:
+      StackName: !Ref StackName
+      EntitlementName: tellers
+      ApplicationIdentifier: Chrome
+
+  BackOfficeChrome:
+    Type: AWS::AppStream::ApplicationEntitlementAssociation
+    DependsOn: TellersChrome
+    Properties:
+      StackName: !Ref StackName
+      EntitlementName: back-office
+      ApplicationIdentifier: Chrome
+```
+
+Notes on the template:
+
+- **The chain.** Each resource depends on the one before it, so CloudFormation creates them strictly in sequence. Deployment is slower, but it does not hit the rate limit.
+- **`AppVisibility: ASSOCIATED`** means users only see the applications associated with their entitlement. `ALL` would show every application in the stack.
+- **`ApplicationIdentifier`** is the application `Name` from the `AppCatalogConfig` in the import runbook (`BankTeller`, `Chrome`). Keep the names in sync.
+
+### Deploy it from Terraform
+
+Terraform deploys the template with `aws_cloudformation_stack`, so it is still part of the `workspaces` stack and goes through the same `terraform plan` and `terraform apply`:
+
+```hcl
+resource "aws_cloudformation_stack" "entitlements" {
+  name          = "workspaces-applications-entitlements"
+  template_body = file("${path.module}/cloudformation/entitlements.yaml")
+
+  parameters = {
+    StackName = aws_appstream_stack.bank.name
+  }
+}
+```
+
 ## Operating it
 
 - **Monthly cadence.** Schedule the Image Builder pipeline for the week after Patch Tuesday. The import runs by itself, and the team only reviews the result and promotes the image to the production fleet.
@@ -478,4 +583,7 @@ Users open banking applications through WorkSpaces Applications instead of on th
 - [CreateImportedImage API reference](https://docs.aws.amazon.com/appstream2/latest/APIReference/API_CreateImportedImage.html)
 - [Use EventBridge with Image Builder pipelines](https://docs.aws.amazon.com/imagebuilder/latest/userguide/ev-rules-for-pipeline.html)
 - [EC2 Image Builder events reference](https://docs.aws.amazon.com/eventbridge/latest/ref/events-ref-imagebuilder.html)
+- [AWS::AppStream::Entitlement (CloudFormation)](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-appstream-entitlement.html)
+- [AWS::AppStream::ApplicationEntitlementAssociation (CloudFormation)](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-appstream-applicationentitlementassociation.html)
+- [Prevent "Rate exceeded" errors in CloudFormation](https://repost.aws/knowledge-center/cloudformation-rate-exceeded-error)
 - [Cevo: Automating WorkSpaces Applications image builds with EC2 Image Builder](https://cevo.com.au/post/how-to-automate-workspaces-applications-appstream-2-0-image-builds-with-ec2-image-builder/)
