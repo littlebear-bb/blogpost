@@ -8,7 +8,7 @@
     <script src="{{ "pagefind/pagefind-ui.js" | relURL }}"></script>
     <script>
       window.addEventListener('DOMContentLoaded', function () {
-        var ui = new PagefindUI({ element: '#search', showSubResults: true, baseUrl: {{ "/" | relURL | jsonify }} });
+        var ui = new PagefindUI({ element: '#search', showSubResults: true, baseUrl: {{ site.Home.RelPermalink }} });
         var q = new URLSearchParams(window.location.search).get('q');
         if (q) { ui.triggerSearch(q); }
       });
