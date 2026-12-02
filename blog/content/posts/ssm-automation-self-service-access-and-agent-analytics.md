@@ -1,6 +1,6 @@
 ---
 title: "Two SSM Automation Runbooks: Self-Service Access Extension and DevOps Agent Chat Analytics"
-date: 2026-12-02T14:00:00+07:00
+date: 2026-12-02T11:30:00+07:00
 description: "A runbook that lets users extend their time-limited access to Darwinium rules on CloudFront after a Jira approval, and a runbook that collects AWS DevOps Agent chat history to measure response time and improve answers."
 tags: ["aws", "ssm", "automation", "iam-identity-center", "devops-agent", "cloudtrail"]
 categories: ["Cloud"]
@@ -29,18 +29,22 @@ Before this runbook, extending access worked like this: the user opened a Jira t
 
 ### The new flow
 
-```text
-User                     Jira                  SSM Automation                 AWS
- |  open ticket ------->  |
- |                        |  manager approves
- |  run runbook with ticket key ------------->  |
- |                                              |  1. who is running me?
- |                                              |  2. ticket approved? same user?
- |                                              |  3. grant permission set -------> IAM Identity Center
- |                                              |  4. set expiry ------------------> EventBridge Scheduler
- |                                              |  5. comment on ticket ---------> Jira
- |                                                                                    |
- |                                       at expiry: remove assignment <--------------+
+```mermaid
+sequenceDiagram
+  actor U as User
+  participant J as Jira
+  participant S as SSM Automation
+  participant IC as Identity Center
+  participant EB as Scheduler
+  U->>J: Open access ticket
+  J-->>J: Manager approves
+  U->>S: Run runbook (ticket, hours)
+  S->>S: 1. Who started me?
+  S->>J: 2. Approved? Same user?
+  S->>IC: 3. Assign permission set
+  S->>EB: 4. Create or move expiry
+  S->>J: 5. Comment "access until ..."
+  EB->>IC: At expiry: remove assignment
 ```
 
 The approval stays in Jira, where managers already work. The runbook enforces three checks before it grants anything:
@@ -251,17 +255,15 @@ Two sources give us everything we need:
 - **CloudTrail** records the chat API calls (`CreateChat`, `SendMessage`) with the caller's identity and the chat's `executionId`. This tells us *who* chatted and *which* executions to fetch. The chat list API cannot do this for us: `ListChats` only returns the chats of the identity that calls it, so a central runbook cannot use it to list everyone's chats.
 - **The DevOps Agent journal** is an ordered log of each execution. `ListJournalRecords` takes an agent space ID and an execution ID and returns records with a `recordType`, a `content` document and a `createdAt` timestamp. The user's prompts, the agent's thinking, its tool calls and its responses are all journal records.
 
-```text
-CloudTrail (CreateChat / SendMessage)
-   |  executionId + who
-   v
-ListJournalRecords(agentSpaceId, executionId, order=ASC)
-   |  records: recordType, content, createdAt
-   v
-Group into turns: prompt -> thinking -> tools -> response
-   |
-   v
-S3: turns.jsonl (one line per turn) + summary.json (response times per user)
+```mermaid
+flowchart TD
+  CT["CloudTrail<br/>CreateChat / SendMessage"]
+  JR["ListJournalRecords<br/>(agentSpaceId, executionId, order = ASC)"]
+  G["Group into turns<br/>prompt → thinking → tools → response"]
+  S3[("S3<br/>turns.jsonl + summary.json")]
+  CT -->|"executionId + who"| JR
+  JR -->|"recordType, content, createdAt"| G
+  G --> S3
 ```
 
 ### Step 0: Find your record types
