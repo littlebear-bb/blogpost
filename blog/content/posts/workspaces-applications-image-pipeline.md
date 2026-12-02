@@ -68,13 +68,14 @@ If you target **Windows Server 2025**, the AMI must use UEFI boot and NitroTPM v
 
 ```text
 EC2 Image Builder pipeline (scheduled, e.g. monthly after Patch Tuesday)
-   |  components: Windows updates, banking client, hardening, tests
+   |  components: update-windows, build.yaml, hardening.yaml, test.yaml
    v
 AMI (state AVAILABLE)
    |
    |  EventBridge rule: "EC2 Image Builder Image State Change" -> AVAILABLE
    v
 SSM Automation runbook "ImportToWorkSpacesApplications"
+(ssm/import-to-workspaces-applications.yaml)
    1. Get the AMI ID from the Image Builder image ARN
    2. Dry-run CreateImportedImage
    3. CreateImportedImage (with app catalog + runtime validation)
@@ -84,59 +85,154 @@ SSM Automation runbook "ImportToWorkSpacesApplications"
 
 Each piece does one job. Image Builder owns "what is on the machine". SSM Automation owns "get it into WorkSpaces Applications". EventBridge connects them, so a pipeline run ends with an image ready to stream.
 
-## Step 1: Image Builder component for the banking client
+## Project layout
 
-A component is a YAML document with build and test phases. This one installs a (fictional) teller client from a private S3 bucket. The build instance needs access to that bucket and to Windows Update.
+I keep each concern in its own file. Image Builder components live in `components/`: one file installs the applications, one hardens the OS, one tests the result. The SSM Automation runbook has its own file in `ssm/`.
+
+```text
+image-pipeline/
+├── components/
+│   ├── build.yaml        # install the business applications
+│   ├── hardening.yaml    # OS hardening baseline
+│   └── test.yaml         # checks that run on a test instance
+└── ssm/
+    └── import-to-workspaces-applications.yaml   # SSM Automation runbook
+```
+
+Splitting the files keeps changes small and easy to review. Adding an application only touches `build.yaml` and `test.yaml`. A security review only needs to read `hardening.yaml`. The import logic changes independently of what is installed on the image. You can add more components the same way, for example `config.yaml` for registry settings or fonts.
+
+## Step 1: Image Builder components
+
+### components/build.yaml
+
+This component installs the business applications. The example installs a (fictional) Bank Teller client and Google Chrome from a private S3 bucket. Every application follows the same pattern: download the installer, install it silently, fail the build if the installer returns an error. The build instance needs access to the bucket and to Windows Update.
 
 ```yaml
-name: InstallBankTellerClient
-description: Install the Bank Teller desktop client
+name: BuildApplications
+description: Install business applications for WorkSpaces Applications
 schemaVersion: 1.0
 
 phases:
   - name: build
     steps:
-      - name: DownloadInstaller
+      - name: DownloadInstallers
         action: S3Download
         inputs:
           - source: s3://my-bank-artifacts/teller/BankTeller-4.2.1.msi
             destination: C:\Installers\BankTeller.msi
+          - source: s3://my-bank-artifacts/chrome/GoogleChromeStandaloneEnterprise64.msi
+            destination: C:\Installers\Chrome.msi
 
-      - name: InstallClient
+      - name: InstallApplications
         action: ExecutePowerShell
         inputs:
           commands:
             - |
-              $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList '/i C:\Installers\BankTeller.msi /qn /norestart'
-              if ($p.ExitCode -ne 0) { throw "Installer failed with exit code $($p.ExitCode)" }
+              foreach ($msi in @('C:\Installers\BankTeller.msi', 'C:\Installers\Chrome.msi')) {
+                $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/i `"$msi`" /qn /norestart"
+                if ($p.ExitCode -ne 0) { throw "$msi failed with exit code $($p.ExitCode)" }
+              }
 
       - name: Cleanup
         action: ExecutePowerShell
         inputs:
           commands:
             - Remove-Item -Recurse -Force C:\Installers
+```
 
-  - name: test
+### components/hardening.yaml
+
+This component applies the OS baseline. The settings below are a small example. In practice this file holds your bank's baseline (for example CIS Benchmark for Windows Server). Test it with streaming early: some settings, such as strict RDP or service restrictions, can break the WorkSpaces Applications agent.
+
+```yaml
+name: Hardening
+description: OS hardening baseline
+schemaVersion: 1.0
+
+phases:
+  - name: build
     steps:
-      - name: VerifyInstalled
+      - name: DisableSmb1
+        action: ExecutePowerShell
+        inputs:
+          commands:
+            - Set-SmbServerConfiguration -EnableSMB1Protocol $false -Force
+
+      - name: DisableLlmnr
         action: ExecutePowerShell
         inputs:
           commands:
             - |
-              if (-not (Test-Path 'C:\Program Files\BankTeller\Teller.exe')) {
-                throw 'Teller.exe not found'
-              }
+              $key = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient'
+              New-Item -Path $key -Force | Out-Null
+              Set-ItemProperty -Path $key -Name EnableMulticast -Value 0 -Type DWord
+
+      - name: EnableFirewall
+        action: ExecutePowerShell
+        inputs:
+          commands:
+            - Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True
 ```
 
-Every other application (a browser, a PDF reader, internal tools) is just another component: install it in the build phase, verify it in the test phase, and add it to the application catalog.
+### components/test.yaml
 
-Combine the components in an image recipe with:
+This component only has a `test` phase. Image Builder runs it on a separate test instance launched from the new AMI, so it checks the real image rather than the build instance. If any check fails, the pipeline stops and no AMI is distributed, so nothing gets imported.
 
-- An AWS-managed Windows Server 2022 base image as the parent.
-- The Amazon-managed `update-windows` component, so every build starts fully patched.
-- Your hardening component (CIS or your bank's baseline). Test the baseline with streaming early. Some settings, such as aggressive RDP or service restrictions, can break the WorkSpaces Applications agent.
+```yaml
+name: TestImage
+description: Verify applications and hardening on the new image
+schemaVersion: 1.0
 
-Attach the recipe to a pipeline with a schedule, an infrastructure configuration for the build instance, and an instance profile with `AmazonSSMManagedInstanceCore` and `EC2InstanceProfileForImageBuilder`.
+phases:
+  - name: test
+    steps:
+      - name: VerifyApplications
+        action: ExecutePowerShell
+        inputs:
+          commands:
+            - |
+              $apps = @(
+                'C:\Program Files\BankTeller\Teller.exe',
+                'C:\Program Files\Google\Chrome\Application\chrome.exe'
+              )
+              foreach ($app in $apps) {
+                if (-not (Test-Path $app)) { throw "$app not found" }
+              }
+
+      - name: VerifyHardening
+        action: ExecutePowerShell
+        inputs:
+          commands:
+            - |
+              if ((Get-SmbServerConfiguration).EnableSMB1Protocol) { throw 'SMBv1 is still enabled' }
+              $off = Get-NetFirewallProfile | Where-Object { -not $_.Enabled }
+              if ($off) { throw "Firewall disabled on: $($off.Name -join ', ')" }
+```
+
+### Register the components and build the recipe
+
+Each file becomes an Image Builder component:
+
+```bash
+for c in build hardening test; do
+  aws imagebuilder create-component \
+    --name "bank-$c" \
+    --semantic-version 1.0.0 \
+    --platform Windows \
+    --data "file://components/$c.yaml"
+done
+```
+
+Then create an image recipe with components in this order:
+
+1. The Amazon-managed `update-windows` component, so every build starts fully patched.
+2. `bank-build`
+3. `bank-hardening`
+4. `bank-test`
+
+Use an AWS-managed Windows Server 2022 base image as the parent. Attach the recipe to a pipeline with a schedule, an infrastructure configuration for the build instance, and an instance profile with `AmazonSSMManagedInstanceCore` and `EC2InstanceProfileForImageBuilder`.
+
+When you change a component, bump its semantic version (`1.0.1`, `1.1.0`, ...) and create a new recipe version. Image Builder components are immutable, so every image can be traced to the exact component versions it was built from.
 
 ## Step 2: IAM role that WorkSpaces Applications uses to read the AMI
 
@@ -173,6 +269,8 @@ Permissions policy (scope it further with conditions on AMI tags if your account
 If the AMI's snapshots are encrypted with a customer managed KMS key, the key policy must also allow WorkSpaces Applications to use it.
 
 ## Step 3: The SSM Automation runbook
+
+### ssm/import-to-workspaces-applications.yaml
 
 The runbook mostly uses `aws:executeAwsApi` and `aws:waitForAwsResourceProperty`, so there is no Lambda function to maintain. The dry run is the exception: when validation passes, `CreateImportedImage` with `DryRun` answers with a `DryRunOperationException` (HTTP 412). An `aws:executeAwsApi` step would treat that as a failure, so the dry run runs in a short `aws:executeScript` step that catches it.
 
@@ -302,6 +400,20 @@ Notes on the runbook:
 - **Waiting.** Import plus runtime validation can take a long time, so the wait step allows three hours. If the image ends in `FAILED`, the wait step times out and the execution fails. Check the image's error details with `aws appstream describe-images --names <name>`.
 - **Fleet update.** Leave `FleetName` empty for production and promote the image after testing on a staging fleet. When you update a running fleet's image, new sessions use the new image after instances are replaced. Existing sessions continue on the old one.
 - **Automation role.** The role in `AutomationAssumeRole` needs `imagebuilder:GetImage`, `appstream:CreateImportedImage`, `appstream:DescribeImages`, `appstream:UpdateFleet`, and `iam:PassRole` on the import role.
+
+### Register the runbook
+
+The runbook file is registered as an SSM Automation document:
+
+```bash
+aws ssm create-document \
+  --name ImportToWorkSpacesApplications \
+  --document-type Automation \
+  --document-format YAML \
+  --content file://ssm/import-to-workspaces-applications.yaml
+```
+
+When you change the file later, run `aws ssm update-document` with `--document-version '$LATEST'`, then set the new version as default with `aws ssm update-document-default-version`. The EventBridge rule always runs the default version.
 
 ## Step 4: Connect Image Builder to the runbook with EventBridge
 
