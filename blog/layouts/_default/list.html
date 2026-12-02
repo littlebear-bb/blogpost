@@ -1,0 +1,11 @@
+{{ define "main" }}
+<div class="layout" id="content">
+  <main>
+    <header class="page-header"><h1>{{ .Title }}</h1></header>
+    {{ $pag := .Paginate .Pages }}
+    {{ range $pag.Pages }}{{ partial "card.html" . }}{{ end }}
+    {{ partial "pagination.html" . }}
+  </main>
+  {{ partial "sidebar.html" . }}
+</div>
+{{ end }}

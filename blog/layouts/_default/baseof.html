@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="{{ site.Language.LanguageCode | default "en" }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ if .IsHome }}{{ site.Title }}{{ else }}{{ .Title }} | {{ site.Title }}{{ end }}</title>
+  <meta name="description" content="{{ with .Description }}{{ . }}{{ else }}{{ site.Params.description }}{{ end }}">
+  <script>
+    (function(){try{var t=localStorage.getItem('devnotes-theme');if(!t){t=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';}document.documentElement.setAttribute('data-theme',t);}catch(e){}})();
+  </script>
+  <link rel="stylesheet" href="{{ "css/style.css" | relURL }}">
+  {{ with .OutputFormats.Get "rss" }}<link rel="alternate" type="application/rss+xml" href="{{ .RelPermalink }}" title="{{ site.Title }}">{{ end }}
+</head>
+<body>
+  <a class="skip-link screen-reader-text" href="#content">Skip to content</a>
+  {{ partial "header.html" . }}
+  <div class="container">
+    {{ block "main" . }}{{ end }}
+  </div>
+  <footer class="site-footer">
+    <div class="container"><p>&copy; {{ now.Year }} {{ site.Title }}. Built with Hugo and GitHub Pages.</p></div>
+  </footer>
+  <script src="{{ "js/theme.js" | relURL }}"></script>
+</body>
+</html>

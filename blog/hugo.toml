@@ -1,0 +1,36 @@
+baseURL = "https://littlebear-bb.github.io/blogpost/"
+languageCode = "en-us"
+title = "DevNotes"
+enableRobotsTXT = true
+pagerSize = 8
+
+[params]
+  description = "Notes on code, tools and things I learn along the way."
+  author = "littlebear-bb"
+  # Comments (Giscus). Leave `repo` empty to disable. See blog/README.md.
+  [params.giscus]
+    repo = ""
+    repoId = ""
+    category = "Announcements"
+    categoryId = ""
+
+[taxonomies]
+  tag = "tags"
+  category = "categories"
+
+[markup.highlight]
+  noClasses = false
+  lineNos = false
+
+[[menus.main]]
+  name = "Home"
+  pageRef = "/"
+  weight = 1
+[[menus.main]]
+  name = "Posts"
+  pageRef = "/posts"
+  weight = 2
+[[menus.main]]
+  name = "About"
+  pageRef = "/about"
+  weight = 3
