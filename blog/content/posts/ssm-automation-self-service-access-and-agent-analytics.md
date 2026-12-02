@@ -253,7 +253,7 @@ Two sources give us everything we need:
 flowchart TD
   CT["CloudTrail<br/>CreateChat / SendMessage"]
   JR["ListJournalRecords<br/>(agentSpaceId, executionId, order = ASC)"]
-  G["Group into turns<br/>prompt → thinking → tools → response"]
+  G["Group into turns<br/>prompt, thinking, tools, response"]
   S3[("S3<br/>turns.jsonl + summary.json")]
   CT -->|"executionId + who"| JR
   JR -->|"recordType, content, createdAt"| G
