@@ -18,7 +18,7 @@ With a traditional setup, the banking client is installed on each workstation, a
 - **Data on endpoints.** Reports, exports and cached data end up on local disks.
 - **Patching drift.** Hundreds of machines run slightly different versions of the client.
 
-WorkSpaces Applications changes the model. The application runs on fleet instances on AWS. The user connects through a browser or the WorkSpaces Applications client and gets a streamed window of the application. Nothing but the display stream and input events crosses to the user's device. The same goes for the browser: Chrome runs on the fleet instance, so web content never reaches the user's machine either.
+WorkSpaces Applications changes the model. The application runs on fleet instances on AWS. The user connects through a browser or the WorkSpaces Applications client and gets a streamed window of the application. Nothing but the display stream and input events crosses to the user's device.
 
 ## How it works for the user
 
@@ -27,7 +27,7 @@ WorkSpaces Applications changes the model. The application runs on fleet instanc
 +-------------------------+          +-----------------------------------+
 | Browser or WorkSpaces   |  pixels  | WorkSpaces Applications fleet     |
 | Applications client     | <------> |  - Bank Teller client             |
-|                         |  input   |  - Google Chrome                  |
+|                         |  input   |  - Other apps (e.g. Chrome)       |
 | (no banking app         |          |            |                      |
 |  installed locally)     |          |            v                      |
 +-------------------------+          |  Banking systems (private network)|
@@ -38,13 +38,13 @@ The idea is simple: users do not open banking applications on their own machines
 
 A few principles keep this setup safe:
 
-1. **Applications run on the fleet, not on the device.** The banking client and the browser are installed only in the image. The user's device needs nothing except a browser or the WorkSpaces Applications client.
+1. **Applications run on the fleet, not on the device.** The banking client and any other application users need are installed only in the image. The user's device needs nothing except a browser or the WorkSpaces Applications client.
 2. **Only the fleet can reach banking systems.** The private network allows traffic from the fleet to the backend. Users' devices have no direct path to it.
 3. **Sign-in through the bank's identity provider.** Federate with SAML 2.0 and enforce MFA there. Users never get AWS credentials.
 4. **Clipboard and file transfer for daily work.** Users need to move data between their device and the session, for example pasting a customer ID into the teller client or uploading a scanned document. In the stack's user settings, allow copy and paste in both directions and allow file upload and download. Leave local printing off unless a business process needs it. This makes it possible for data to leave the session, so pair it with the bank's data loss prevention policy and keep the session logs for audit.
 5. **Clean sessions.** Fleet instances are reset after each session, so nothing a user did is left behind for the next one. That includes uploaded files: users should download anything they need before they end the session.
 
-The network design behind this (subnets, routing, how the fleet reaches the internet for Chrome) depends on each bank's environment. I'll cover it in a separate post.
+The network design behind this (subnets, routing, internet access for the fleet) depends on each bank's environment. I'll cover it in a separate post.
 
 ## The image problem
 
@@ -128,72 +128,9 @@ phases:
               }
 ```
 
-A second component installs Google Chrome from the enterprise MSI and applies Chrome policies through the registry. The policies block every URL except an allowlist, block downloads, and turn off incognito mode and the password manager. Replace the example domains with the sites your users actually need.
+Every other application (a browser, a PDF reader, internal tools) is just another component: install it in the build phase, verify it in the test phase, and add it to the application catalog.
 
-```yaml
-name: InstallChromeLockedDown
-description: Install Google Chrome Enterprise with an URL allowlist
-schemaVersion: 1.0
-
-phases:
-  - name: build
-    steps:
-      - name: DownloadChrome
-        action: S3Download
-        inputs:
-          - source: s3://my-bank-artifacts/chrome/GoogleChromeStandaloneEnterprise64.msi
-            destination: C:\Installers\Chrome.msi
-
-      - name: InstallChrome
-        action: ExecutePowerShell
-        inputs:
-          commands:
-            - |
-              $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList '/i C:\Installers\Chrome.msi /qn /norestart'
-              if ($p.ExitCode -ne 0) { throw "Chrome installer failed with exit code $($p.ExitCode)" }
-              Remove-Item -Recurse -Force C:\Installers
-
-      - name: ApplyChromePolicies
-        action: ExecutePowerShell
-        inputs:
-          commands:
-            - |
-              $base = 'HKLM:\SOFTWARE\Policies\Google\Chrome'
-              New-Item -Path $base -Force | Out-Null
-              # 3 = block all downloads, 1 = incognito disabled
-              Set-ItemProperty -Path $base -Name DownloadRestrictions -Value 3 -Type DWord
-              Set-ItemProperty -Path $base -Name IncognitoModeAvailability -Value 1 -Type DWord
-              Set-ItemProperty -Path $base -Name PasswordManagerEnabled -Value 0 -Type DWord
-              Set-ItemProperty -Path $base -Name BrowserSignin -Value 0 -Type DWord
-              Set-ItemProperty -Path $base -Name SyncDisabled -Value 1 -Type DWord
-
-              # Block everything, then allow specific sites
-              New-Item -Path "$base\URLBlocklist" -Force | Out-Null
-              Set-ItemProperty -Path "$base\URLBlocklist" -Name '1' -Value '*'
-              New-Item -Path "$base\URLAllowlist" -Force | Out-Null
-              $allow = @('regulator.example.gov', 'portal.cardscheme.example', 'docs.vendor.example')
-              for ($i = 0; $i -lt $allow.Count; $i++) {
-                Set-ItemProperty -Path "$base\URLAllowlist" -Name ($i + 1).ToString() -Value $allow[$i]
-              }
-
-  - name: test
-    steps:
-      - name: VerifyChrome
-        action: ExecutePowerShell
-        inputs:
-          commands:
-            - |
-              if (-not (Test-Path 'C:\Program Files\Google\Chrome\Application\chrome.exe')) {
-                throw 'chrome.exe not found'
-              }
-              if ((Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Google\Chrome').DownloadRestrictions -ne 3) {
-                throw 'Chrome policies not applied'
-              }
-```
-
-Chrome's auto-update service is not useful on non-persistent fleet instances, because every session starts from the image. Chrome gets updated when the monthly pipeline downloads a newer MSI into the S3 bucket.
-
-Combine both components in an image recipe with:
+Combine the components in an image recipe with:
 
 - An AWS-managed Windows Server 2022 base image as the parent.
 - The Amazon-managed `update-windows` component, so every build starts fully patched.
@@ -408,5 +345,4 @@ Users open banking applications through WorkSpaces Applications instead of on th
 - [CreateImportedImage API reference](https://docs.aws.amazon.com/appstream2/latest/APIReference/API_CreateImportedImage.html)
 - [Use EventBridge with Image Builder pipelines](https://docs.aws.amazon.com/imagebuilder/latest/userguide/ev-rules-for-pipeline.html)
 - [EC2 Image Builder events reference](https://docs.aws.amazon.com/eventbridge/latest/ref/events-ref-imagebuilder.html)
-- [Chrome Enterprise policy list](https://chromeenterprise.google/policies/)
 - [Cevo: Automating WorkSpaces Applications image builds with EC2 Image Builder](https://cevo.com.au/post/how-to-automate-workspaces-applications-appstream-2-0-image-builds-with-ec2-image-builder/)
