@@ -1,5 +1,6 @@
 baseURL = "https://littlebear-bb.github.io/blogpost/"
 languageCode = "en-us"
+titleCaseStyle = "none"
 title = "DevNotes"
 enableRobotsTXT = true
 pagerSize = 8
