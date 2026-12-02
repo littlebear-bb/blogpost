@@ -1,24 +1,26 @@
-<script type="module">
-  import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+<script src="{{ "js/mermaid.min.js" | relURL }}"></script>
+<script>
+  (function () {
+    var blocks = Array.prototype.slice.call(document.querySelectorAll("pre.mermaid"));
+    if (!window.mermaid || !blocks.length) { return; }
+    blocks.forEach(function (b) { b.dataset.source = b.textContent; });
 
-  const blocks = [...document.querySelectorAll("pre.mermaid")];
-  blocks.forEach((b) => { b.dataset.source = b.textContent; });
+    function render() {
+      var dark = document.documentElement.getAttribute("data-theme") === "dark";
+      window.mermaid.initialize({
+        startOnLoad: false,
+        securityLevel: "strict",
+        theme: dark ? "dark" : "default",
+        fontFamily: getComputedStyle(document.body).fontFamily,
+        flowchart: { useMaxWidth: true, htmlLabels: true },
+        sequence: { useMaxWidth: false }
+      });
+      blocks.forEach(function (b) { b.removeAttribute("data-processed"); b.textContent = b.dataset.source; });
+      window.mermaid.run({ nodes: blocks });
+    }
 
-  async function render() {
-    const dark = document.documentElement.getAttribute("data-theme") === "dark";
-    mermaid.initialize({
-      startOnLoad: false,
-      securityLevel: "strict",
-      theme: dark ? "dark" : "default",
-      fontFamily: getComputedStyle(document.body).fontFamily,
-      flowchart: { useMaxWidth: true, htmlLabels: true },
-      sequence: { useMaxWidth: false },
-    });
-    blocks.forEach((b) => { b.removeAttribute("data-processed"); b.textContent = b.dataset.source; });
-    await mermaid.run({ nodes: blocks });
-  }
-
-  render();
-  // Re-render with the matching theme when the reader toggles light/dark
-  new MutationObserver(render).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    render();
+    // Re-render with the matching theme when the reader toggles light/dark
+    new MutationObserver(render).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+  })();
 </script>
