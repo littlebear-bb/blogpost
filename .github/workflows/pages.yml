@@ -1,0 +1,47 @@
+name: Deploy blog to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths: ["blog/**", ".github/workflows/pages.yml"]
+  pull_request:
+    paths: ["blog/**", ".github/workflows/pages.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: peaceiris/actions-hugo@v3
+        with:
+          hugo-version: "0.147.0"
+      - name: Build site
+        working-directory: blog
+        run: hugo --minify
+      - name: Build search index
+        working-directory: blog
+        run: npx --yes pagefind --site public
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: blog/public
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

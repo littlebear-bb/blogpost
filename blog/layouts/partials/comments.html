@@ -1,0 +1,26 @@
+{{ with site.Params.giscus }}
+{{ if .repo }}
+<section class="comments-area" id="comments">
+  <h2>Comments</h2>
+  <div id="giscus-container"></div>
+  <script>
+    (function () {
+      var s = document.createElement('script');
+      s.src = 'https://giscus.app/client.js';
+      s.async = true;
+      s.crossOrigin = 'anonymous';
+      s.setAttribute('data-repo', {{ .repo | jsonify }});
+      s.setAttribute('data-repo-id', {{ .repoId | jsonify }});
+      s.setAttribute('data-category', {{ .category | jsonify }});
+      s.setAttribute('data-category-id', {{ .categoryId | jsonify }});
+      s.setAttribute('data-mapping', 'pathname');
+      s.setAttribute('data-reactions-enabled', '1');
+      s.setAttribute('data-input-position', 'top');
+      s.setAttribute('data-lang', 'en');
+      s.setAttribute('data-theme', document.documentElement.getAttribute('data-theme') || 'light');
+      document.getElementById('giscus-container').appendChild(s);
+    })();
+  </script>
+</section>
+{{ end }}
+{{ end }}

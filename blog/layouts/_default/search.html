@@ -1,0 +1,18 @@
+{{ define "main" }}
+<div class="layout no-sidebar" id="content">
+  <main>
+    <header class="page-header"><h1>{{ .Title }}</h1></header>
+    <link href="{{ "pagefind/pagefind-ui.css" | relURL }}" rel="stylesheet">
+    <div id="search"></div>
+    <noscript><p>Search needs JavaScript.</p></noscript>
+    <script src="{{ "pagefind/pagefind-ui.js" | relURL }}"></script>
+    <script>
+      window.addEventListener('DOMContentLoaded', function () {
+        var ui = new PagefindUI({ element: '#search', showSubResults: true, baseUrl: {{ "/" | relURL | jsonify }} });
+        var q = new URLSearchParams(window.location.search).get('q');
+        if (q) { ui.triggerSearch(q); }
+      });
+    </script>
+  </main>
+</div>
+{{ end }}

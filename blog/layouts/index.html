@@ -1,0 +1,10 @@
+{{ define "main" }}
+<div class="layout" id="content">
+  <main>
+    {{ $pag := .Paginate (where site.RegularPages "Type" "posts") }}
+    {{ range $pag.Pages }}{{ partial "card.html" . }}{{ end }}
+    {{ partial "pagination.html" . }}
+  </main>
+  {{ partial "sidebar.html" . }}
+</div>
+{{ end }}

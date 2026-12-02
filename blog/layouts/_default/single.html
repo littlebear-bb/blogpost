@@ -1,0 +1,29 @@
+{{ define "main" }}
+{{ $isPost := eq .Type "posts" }}
+<div class="layout{{ if not $isPost }} no-sidebar{{ end }}" id="content">
+  <main>
+    <article data-pagefind-body>
+      <h1 class="entry-title">{{ .Title }}</h1>
+      {{ if $isPost }}{{ partial "meta.html" . }}{{ end }}
+      <div class="entry-content">{{ .Content }}</div>
+      {{ if $isPost }}
+      {{ with .Params.tags }}
+      <div class="tags">
+        {{ range . }}<a href="{{ printf "tags/%s/" (. | urlize) | relLangURL }}">{{ . }}</a>{{ end }}
+      </div>
+      {{ end }}
+      {{ end }}
+    </article>
+    {{ if $isPost }}
+    <nav class="post-navigation">
+      <div class="nav-links">
+        {{ with .PrevInSection }}<a href="{{ .RelPermalink }}">&larr; {{ .Title }}</a>{{ end }}
+        {{ with .NextInSection }}<a href="{{ .RelPermalink }}">{{ .Title }} &rarr;</a>{{ end }}
+      </div>
+    </nav>
+    {{ partial "comments.html" . }}
+    {{ end }}
+  </main>
+  {{ if $isPost }}{{ partial "sidebar.html" . }}{{ end }}
+</div>
+{{ end }}

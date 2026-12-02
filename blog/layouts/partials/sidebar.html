@@ -1,0 +1,24 @@
+<aside class="sidebar" aria-label="Sidebar">
+  <section class="widget">
+    <h2 class="widget-title">About</h2>
+    <p>{{ site.Params.description }}</p>
+  </section>
+  <section class="widget">
+    <h2 class="widget-title">Recent Posts</h2>
+    <ul>
+      {{ range first 5 (where site.RegularPages "Type" "posts") }}
+      <li><a href="{{ .RelPermalink }}">{{ .Title }}</a></li>
+      {{ end }}
+    </ul>
+  </section>
+  {{ with site.Taxonomies.tags }}
+  <section class="widget">
+    <h2 class="widget-title">Tags</h2>
+    <div class="tags">
+      {{ range .Alphabetical }}
+      <a href="{{ .Page.RelPermalink }}">{{ .Page.Title }} ({{ .Count }})</a>
+      {{ end }}
+    </div>
+  </section>
+  {{ end }}
+</aside>

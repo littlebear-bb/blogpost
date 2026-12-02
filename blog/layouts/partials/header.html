@@ -1,0 +1,25 @@
+<header class="site-header">
+  <div class="container header-inner">
+    <div class="branding">
+      <p class="site-title"><a href="{{ "/" | relURL }}">{{ site.Title }}</a></p>
+    </div>
+    <nav class="main-nav" aria-label="Primary">
+      <ul>
+        {{ range site.Menus.main }}
+        <li><a href="{{ .URL }}">{{ .Name }}</a></li>
+        {{ end }}
+      </ul>
+    </nav>
+    <div class="header-tools">
+      <form class="search-form" role="search" action="{{ "search/" | relURL }}" method="get">
+        <label class="screen-reader-text" for="header-search">Search</label>
+        <input type="search" id="header-search" name="q" placeholder="Search&hellip;" required>
+        <button type="submit">Search</button>
+      </form>
+      <button type="button" id="theme-toggle" class="icon-btn theme-toggle" aria-label="Toggle light/dark theme">
+        <span class="icon-moon" aria-hidden="true">&#9790;</span>
+        <span class="icon-sun" aria-hidden="true">&#9728;</span>
+      </button>
+    </div>
+  </div>
+</header>
